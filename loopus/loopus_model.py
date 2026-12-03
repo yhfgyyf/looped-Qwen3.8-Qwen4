@@ -40,7 +40,7 @@ class LoopUSConfig:
     ce_chunk_size: int = 1024
     # Loop depths sampled during training (uniform over [2..train_max_loops])
     train_max_loops: int = 3
-    # V2: share core LoRA across K=1..K so K1->K2->K3 measures pure loop depth without LoRA-toggle confound
+    # Share core LoRA across K=1..K so K1->K2->K3 measures pure loop depth without LoRA-toggle confound
     share_lora_k1: bool = False
 
 
@@ -210,7 +210,7 @@ def _chunked_v3_sft_block(
     margin: float,
     margin_coef: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """V3 chunked objective: hard-token weighted CE + progressive depth margin + difficulty-inverse exact Base-KL."""
+    """Chunked objective: hard-token weighted CE + progressive depth margin + difficulty-inverse exact Base-KL."""
     logits_k = F.linear(h_chunk, lm_head_weight).float()
     logp_k = F.log_softmax(logits_k, dim=-1)
     per_tok = F.nll_loss(logp_k, labels_chunk, reduction="none")
@@ -528,7 +528,7 @@ class LoopUSQwen35(nn.Module):
             **gate_stats,
         }
 
-    def forward_train_v2_sft(
+    def forward_train_sft(
         self,
         input_ids: torch.Tensor,
         labels: torch.Tensor,
@@ -540,14 +540,14 @@ class LoopUSQwen35(nn.Module):
         kl_coef: float = 0.10,
         kl_sample_tokens: int = 256,
     ) -> dict:
-        """Upgrade 1: Shared-LoRA LoopUS SFT with Hard-Token Focus + Progressive Depth Margin + Base KL Anchor.
+        """Shared-LoRA LoopUS SFT with Hard-Token Focus + Progressive Depth Margin + Base KL Anchor.
 
         - Encoder (L0..23) runs under no_grad()
         - Base reference pass (lora=OFF, no_grad) anchors K=1 via KL to prevent style drift/forgetting
         - K=1, 2, ..., num_loops ALL share Core LoRA so K1->K2->K3 measures genuine recurrent depth
         - Top-25% hardest tokens get 4x weight on k>=2 + explicit ReLU(l_k - sg(l_{k-1}) + margin)
         """
-        assert self.cfg.share_lora_k1, "forward_train_v2_sft requires share_lora_k1=True"
+        assert self.cfg.share_lora_k1, "forward_train_sft requires share_lora_k1=True"
         assert 2 <= num_loops <= self.cfg.max_loops
 
         # 1. Frozen Encoder + Frozen Base Reference under no_grad
@@ -650,7 +650,7 @@ class LoopUSQwen35(nn.Module):
             "g_out_mean": g_out_m,
         }
 
-    def forward_train_v2_rlvr(
+    def forward_train_rlvr(
         self,
         input_ids: torch.Tensor,
         opt_token_ids: torch.Tensor,
@@ -783,7 +783,7 @@ class LoopUSQwen35(nn.Module):
             "g_out_mean": g_out_m,
         }
 
-    def forward_train_v3_sft(
+    def forward_train_frozen_k1_sft(
         self,
         input_ids: torch.Tensor,
         labels: torch.Tensor,
@@ -796,11 +796,11 @@ class LoopUSQwen35(nn.Module):
         chunk_size: int = 512,
         uniform_kl: bool = False,
     ) -> dict:
-        """V3 Stage 1 SFT: Strictly Frozen K=1 + Difficulty-Inverse Full-Sequence Base-KL
+        """Frozen-K1 SFT: Strictly Frozen K=1 + Difficulty-Inverse Full-Sequence Base-KL
         + Top-20% Hard-Token Focus + Progressive Cross-Loop Margin (supports up to 16k seq).
         """
         assert 2 <= num_loops <= self.cfg.max_loops
-        assert not self.cfg.share_lora_k1, "V3 requires share_lora_k1=False (Frozen Base K=1 moat)"
+        assert not self.cfg.share_lora_k1, "Frozen-K1 SFT requires share_lora_k1=False"
 
         # 1. Frozen Encoder + Frozen Base K=1 under no_grad
         with torch.no_grad():
@@ -897,7 +897,7 @@ class LoopUSQwen35(nn.Module):
             "g_out_mean": g_out_m,
         }
 
-    def forward_train_v3_seq_grpo(
+    def forward_train_seq_grpo(
         self,
         input_ids: torch.Tensor,
         labels: torch.Tensor,
@@ -908,7 +908,7 @@ class LoopUSQwen35(nn.Module):
         old_logps: Optional[torch.Tensor] = None,
         chunk_size: int = 512,
     ) -> dict:
-        """V3 Stage 2: Sequence-Level Verifiable GRPO over full CoT/Code/Agentic rollouts
+        """Sequence-Level Verifiable GRPO over full CoT/Code/Agentic rollouts
         with Frozen Base K=1 and exact full-sequence token-level Base-KL anchoring.
         """
         assert 2 <= num_loops <= self.cfg.max_loops

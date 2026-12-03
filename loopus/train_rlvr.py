@@ -1,4 +1,4 @@
-"""Stage 2 Analytical Rao-Blackwellized GRPO (V2-RLVR) for LoopUS on multiple-choice STEM JSONL datasets."""
+"""Analytical Rao-Blackwellized GRPO (RLVR) for LoopUS on multiple-choice STEM JSONL datasets."""
 import argparse
 import json
 import math
@@ -61,12 +61,12 @@ def eval_rlvr_dev(model: LoopUSQwen35, dev_encoded: list, max_k: int = 4):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Stage 2 Analytical GRPO (V2-RLVR) for LoopUS")
+    ap = argparse.ArgumentParser(description="Analytical GRPO (RLVR) for LoopUS")
     ap.add_argument("--model_dir", type=str, required=True)
     ap.add_argument("--init_ckpt", type=str, required=True, help="Stage 1 LoopUS SFT checkpoint (.pt)")
     ap.add_argument("--rlvr_jsonl", type=str, required=True, help="JSONL with keys `prompt`, `answer`, optional `num_options`")
     ap.add_argument("--replay_4k_pt", type=str, default="", help="Optional 4k SFT tensor (.pt) for interleaved CoT replay")
-    ap.add_argument("--output_dir", type=str, default="./outputs/loopus_v2_rlvr")
+    ap.add_argument("--output_dir", type=str, default="./outputs/loopus_rlvr")
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--batch_size", type=int, default=8)
     ap.add_argument("--replay_every", type=int, default=5)
@@ -97,7 +97,7 @@ def main():
     dv_enc = [encode_rlvr_item(tok, it, letter_ids) for it in raw[-dev_n:]]
     tr_enc = [x for x in tr_enc if len(x[0]) <= 2048]
     dv_enc = [x for x in dv_enc if len(x[0]) <= 2048]
-    print(f"[V2-RLVR] Encoded train={len(tr_enc)}, internal_dev={len(dv_enc)}", flush=True)
+    print(f"[LoopUS-RLVR] Encoded train={len(tr_enc)}, internal_dev={len(dv_enc)}", flush=True)
 
     tr4 = torch.load(a.replay_4k_pt, weights_only=True) if (a.replay_4k_pt and os.path.exists(a.replay_4k_pt)) else None
     os.makedirs(a.output_dir, exist_ok=True)
@@ -136,7 +136,7 @@ def main():
                 ptr = 0
             ids, opt_ids, gold_idx = tr_enc[ptr]
             ptr += 1
-            res = model.forward_train_v2_rlvr(
+            res = model.forward_train_rlvr(
                 torch.tensor([ids], device="cuda", dtype=torch.long),
                 torch.tensor(opt_ids, device="cuda", dtype=torch.long),
                 gold_idx, num_loops=3, kl_coef=a.kl_coef, prog_coef=0.40, rank_coef=0.30,
@@ -150,7 +150,7 @@ def main():
         if tr4 is not None and step % a.replay_every == 0:
             ri = rep_ptr % tr4["input_ids"].shape[0]
             rep_ptr += 1
-            r_res = model.forward_train_v2_sft(
+            r_res = model.forward_train_sft(
                 tr4["input_ids"][ri : ri + 1].cuda(),
                 tr4["labels"][ri : ri + 1].cuda(),
                 num_loops=3, hard_frac=0.25, hard_boost=3.0, margin=0.03, margin_coef=0.4, kl_coef=0.08,
@@ -163,7 +163,7 @@ def main():
 
         if step % 10 == 0 or step == 1:
             print(
-                f"[V2-RLVR {step:3d}/{a.steps}] loss={acc_loss:.4f} "
+                f"[RLVR {step:3d}/{a.steps}] loss={acc_loss:.4f} "
                 f"acc(Ref={100*ref_hit:.0f}% K1={100*k1_hit:.0f}% K3={100*k3_hit:.0f}%) "
                 f"gn={gn:.3f} {time.time()-ts:.1f}s",
                 flush=True,
@@ -180,13 +180,13 @@ def main():
             score = dv["acc"][3] + 0.05 * dv["lp"][3]
             if score > best_score:
                 best_score = score
-                model.save_loopus_checkpoint(os.path.join(a.output_dir, "v2_rlvr_best.pt"), meta={"step": step, "dev": dv})
+                model.save_loopus_checkpoint(os.path.join(a.output_dir, "loopus_rlvr_adapter.pt"), meta={"step": step, "dev": dv})
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
 
-    model.save_loopus_checkpoint(os.path.join(a.output_dir, "v2_rlvr_final.pt"), meta={"steps": a.steps, "wall_min": (time.time() - t_all) / 60.0})
+    model.save_loopus_checkpoint(os.path.join(a.output_dir, "loopus_rlvr_final.pt"), meta={"steps": a.steps, "wall_min": (time.time() - t_all) / 60.0})
     log_f.close()
-    print(f"[V2-RLVR] Finished in {(time.time()-t_all)/60:.1f} min! Saved to {a.output_dir}")
+    print(f"[LoopUS-RLVR] Finished in {(time.time()-t_all)/60:.1f} min! Saved to {a.output_dir}")
 
 
 if __name__ == "__main__":

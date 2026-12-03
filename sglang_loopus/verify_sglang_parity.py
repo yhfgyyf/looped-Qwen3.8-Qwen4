@@ -26,7 +26,7 @@ def main():
     ap = argparse.ArgumentParser(description="Verify SGLang LoopUS server parity against PyTorch reference JSON")
     ap.add_argument("--url", type=str, default="http://127.0.0.1:30028")
     ap.add_argument("--ref_json", type=str, required=True, help="Path to PyTorch reference outputs JSON")
-    ap.add_argument("--arm", type=str, default="V2_K3", choices=["Base_K1", "V2_K1", "V2_K3"])
+    ap.add_argument("--arm", type=str, default="LoopUS_K3", choices=["Base_K1", "LoopUS_K1", "LoopUS_K3"])
     a = ap.parse_args()
 
     ref = json.load(open(a.ref_json, encoding="utf-8"))
@@ -50,10 +50,10 @@ def main():
         )
 
     print(f"==> [{a.arm}] Argmax matches: {matches}/5, max |Δlogp| on PT top1: {max_diff:.4f}")
-    if a.arm == "V2_K3" and "code_prompt" in ref[-1]:
+    if a.arm == "LoopUS_K3" and "code_prompt" in ref[-1]:
         r = query_completion(a.url, ref[-1]["code_prompt"], max_tokens=32, logprobs=None)
         sg_gen = r["choices"][0]["text"]
-        pt_gen = ref[-1]["V2_K3_gen32"]
+        pt_gen = ref[-1]["LoopUS_K3_gen32"]
         print(f"Code 32-tok PT    : {pt_gen!r}")
         print(f"Code 32-tok SGLang: {sg_gen!r}")
         print(f"Exact 32-tok match: {sg_gen == pt_gen}")

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# One-click LoopUS V2.5-SFT training script (single 96 GB GPU: 4k B=4 -> 8k B=2, ~70 GB peak VRAM).
+# One-click LoopUS SFT training script (single 96 GB GPU: 4k B=4 -> 8k B=2, ~70 GB peak VRAM).
 #
 # Quickstart:
 #   MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
 #   INPUT_JSONL="/path/to/train1.jsonl /path/to/train2.jsonl" \
-#   bash scripts/train_v25_sft.sh
+#   bash scripts/train_sft.sh
 #
 # Or if packed tensors (train_4k.pt, val_4k.pt, train_8k.pt, val_8k.pt) already exist:
 #   MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
 #   DATA_DIR=/path/to/packed_data \
-#   bash scripts/train_v25_sft.sh
+#   bash scripts/train_sft.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +19,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 MODEL_DIR="${MODEL_DIR:?Please set MODEL_DIR=/path/to/Qwen3.8-27B-FP8}"
 DATA_DIR="${DATA_DIR:-$REPO_ROOT/work/packed_data}"
 INPUT_JSONL="${INPUT_JSONL:-}"
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/loopus_v25_sft}"
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/loopus_sft}"
 
 # Default 96 GB GPU high-throughput config (~70 GB peak VRAM, ~580 tok/s)
 # For 48-80 GB GPUs, override e.g.: BS_4K=2 ACCUM_4K=4 BS_8K=1 ACCUM_8K=4
@@ -49,13 +49,13 @@ if [ -n "$INPUT_JSONL" ]; then
         --output_dir "$DATA_DIR"
 fi
 
-if [ ! -f "$DATA_DIR/train_4k.pt" ] && [ ! -f "$DATA_DIR/v25_train_4k.pt" ]; then
-    echo "Error: Neither $DATA_DIR/train_4k.pt nor v25_train_4k.pt found."
+if [ ! -f "$DATA_DIR/train_4k.pt" ]; then
+    echo "Error: $DATA_DIR/train_4k.pt not found."
     echo "Set INPUT_JSONL='/path/to/data.jsonl' to pack automatically, or point DATA_DIR to packed tensors."
     exit 1
 fi
 
-echo "=== [Step 2/2] Launching LoopUS V2.5-SFT Training ==="
+echo "=== [Step 2/2] Launching LoopUS SFT Training ==="
 echo "  MODEL_DIR  : $MODEL_DIR"
 echo "  DATA_DIR   : $DATA_DIR"
 echo "  OUTPUT_DIR : $OUTPUT_DIR"
@@ -63,7 +63,7 @@ echo "  4k Phase   : ${STEPS_4K} steps x (B=${BS_4K} x accum=${ACCUM_4K})"
 echo "  8k Phase   : ${STEPS_8K} steps x (B=${BS_8K} x accum=${ACCUM_8K})"
 echo "  Loop Core  : L${LOOP_START}..L${LOOP_END} | LoRA r=${LORA_R} | KL=${KL_COEF} | Margin=${MARGIN_COEF}"
 
-"$PYTHON_BIN" -u "$REPO_ROOT/loopus/train_v25_sft.py" \
+"$PYTHON_BIN" -u "$REPO_ROOT/loopus/train_sft.py" \
     --model_dir "$MODEL_DIR" \
     --data_dir "$DATA_DIR" \
     --output_dir "$OUTPUT_DIR" \
@@ -80,4 +80,4 @@ echo "  Loop Core  : L${LOOP_START}..L${LOOP_END} | LoRA r=${LORA_R} | KL=${KL_C
     --kl_coef "$KL_COEF" \
     --margin_coef "$MARGIN_COEF"
 
-echo "=== Training complete! Best checkpoint: $OUTPUT_DIR/v25_sft_best.pt ==="
+echo "=== Training complete! Best adapter saved to: $OUTPUT_DIR/loopus_adapter.pt ==="

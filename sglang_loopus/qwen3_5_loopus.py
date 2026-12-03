@@ -1,4 +1,4 @@
-"""Native SGLang LoopUS V2 inference runtime for Qwen3.5 / Qwen3.8-27B-FP8.
+"""Native SGLang LoopUS inference runtime for Qwen3.5 / Qwen3.8-27B-FP8.
 
 Activated ONLY when the environment variable `SGLANG_LOOPUS_CKPT` is set.
 Supports unrolled virtual layers so every loop pass k=1..K gets its own
@@ -111,7 +111,7 @@ def _make_lora_hook(slices: List[Tuple[int, int, torch.Tensor, torch.Tensor]], s
 
 
 class LoopUSRuntime(nn.Module):
-    """Holds LoopUS V2 gates, step embeddings, and installs Core LoRA hooks on Qwen3_5ForCausalLM."""
+    """Holds LoopUS gates, step embeddings, and installs Core LoRA hooks on Qwen3_5ForCausalLM."""
 
     def __init__(self, ckpt_path: str, num_loops: int, hidden_size: int, device: torch.device):
         super().__init__()

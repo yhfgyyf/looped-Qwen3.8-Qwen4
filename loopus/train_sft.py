@@ -1,4 +1,4 @@
-"""V2.5-SFT Trainer: Shared-LoRA LoopUS SFT with Hard-Token Focusing, Progressive Depth Margin & Base KL Anchor.
+"""LoopUS SFT Trainer: Shared-LoRA LoopUS SFT with Hard-Token Focusing, Progressive Depth Margin & Base KL Anchor.
 
 Features:
   - On-the-fly FP8 blockwise dequantization + FP32 master weights for Gates/LoRA (fits 27B FP8 on a single 96 GB GPU!)
@@ -73,10 +73,10 @@ def eval_val_nll(model: LoopUSQwen35, val_ids: torch.Tensor, val_lbl: torch.Tens
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Train LoopUS V2.5-SFT on Qwen3.5 / Qwen3.8 FP8")
+    ap = argparse.ArgumentParser(description="Train LoopUS SFT on Qwen3.5 / Qwen3.8 FP8")
     ap.add_argument("--model_dir", type=str, required=True, help="Path to base Qwen3.5/3.8 FP8 model directory")
     ap.add_argument("--data_dir", type=str, required=True, help="Directory containing train_4k.pt, val_4k.pt, train_8k.pt, val_8k.pt")
-    ap.add_argument("--output_dir", type=str, default="./outputs/loopus_v25_sft", help="Output directory for checkpoints and logs")
+    ap.add_argument("--output_dir", type=str, default="./outputs/loopus_sft", help="Output directory for checkpoints and logs")
     ap.add_argument("--loop_start", type=int, default=24, help="First looped core layer index (inclusive)")
     ap.add_argument("--loop_end", type=int, default=39, help="Last looped core layer index (inclusive)")
     ap.add_argument("--max_loops", type=int, default=4, help="Max supported loop depth K")
@@ -123,25 +123,25 @@ def main():
     lora_params = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" in n]
     assert len(gate_params) + len(lora_params) == len(model.trainable_parameters())
     print(
-        f"[LoopUS V2.5-SFT] Trainable: gate/step={sum(p.numel() for p in gate_params)/1e6:.2f}M, "
+        f"[LoopUS-SFT] Trainable: gate/step={sum(p.numel() for p in gate_params)/1e6:.2f}M, "
         f"lora={sum(p.numel() for p in lora_params)/1e6:.2f}M",
         flush=True,
     )
 
-    def _load_pair(prefix_a, prefix_b):
-        for p in (os.path.join(a.data_dir, prefix_a), os.path.join(a.data_dir, prefix_b)):
-            if os.path.exists(p):
-                return torch.load(p, weights_only=True)
-        raise FileNotFoundError(f"Could not find {prefix_a} or {prefix_b} in {a.data_dir}")
+    def _load_pair(name):
+        p = os.path.join(a.data_dir, name)
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"Could not find {name} in {a.data_dir}")
+        return torch.load(p, weights_only=True)
 
-    tr4 = _load_pair("train_4k.pt", "v25_train_4k.pt")
-    va4 = _load_pair("val_4k.pt", "v25_val_4k.pt")
+    tr4 = _load_pair("train_4k.pt")
+    va4 = _load_pair("val_4k.pt")
     has_8k = a.steps_8k > 0 and (
         os.path.exists(os.path.join(a.data_dir, "train_8k.pt"))
-        or os.path.exists(os.path.join(a.data_dir, "v25_train_8k.pt"))
+        
     )
-    tr8 = _load_pair("train_8k.pt", "v25_train_8k.pt") if has_8k else None
-    va8 = _load_pair("val_8k.pt", "v25_val_8k.pt") if has_8k else None
+    tr8 = _load_pair("train_8k.pt") if has_8k else None
+    va8 = _load_pair("val_8k.pt") if has_8k else None
 
     os.makedirs(a.output_dir, exist_ok=True)
     log_f = open(os.path.join(a.output_dir, "train_log.jsonl"), "w")
@@ -191,7 +191,7 @@ def main():
         seq_len = ids_all.shape[1]
         eff_tok = bs * accum * seq_len
         print(
-            f"\n=== LoopUS V2.5-SFT Phase {pname}: {n_steps} steps x (B={bs} x accum={accum} = {eff_tok} tok/step) ===",
+            f"\n=== LoopUS-SFT Phase {pname}: {n_steps} steps x (B={bs} x accum={accum} = {eff_tok} tok/step) ===",
             flush=True,
         )
         torch.cuda.reset_peak_memory_stats()
@@ -209,7 +209,7 @@ def main():
                 ptr += bs
                 ids = ids_all[batch_idx].cuda(non_blocking=True)
                 lbl = lbl_all[batch_idx].cuda(non_blocking=True)
-                res = model.forward_train_v2_sft(
+                res = model.forward_train_sft(
                     ids, lbl, num_loops=a.train_loops, hard_frac=a.hard_frac, hard_boost=a.hard_boost,
                     margin=a.margin, margin_coef=a.margin_coef, kl_coef=a.kl_coef,
                     kl_sample_tokens=256 * bs,
@@ -235,7 +235,7 @@ def main():
 
             if g_step % 5 == 0 or g_step == 1 or g_step == a.steps_4k or g_step == total_steps:
                 print(
-                    f"[V2.5 {g_step:2d}/{total_steps} {pname}] loss={acc_loss:.4f} "
+                    f"[SFT {g_step:2d}/{total_steps} {pname}] loss={acc_loss:.4f} "
                     f"(K1={acc_k1:.4f} K2={acc_k2:.4f} K{a.train_loops}={acc_k3:.4f} dK={acc_k3-acc_k1:+.4f}) "
                     f"kl={acc_kl:.4f} gn={gn:.3f} g_in={g_in:.3f} g_out={g_out:.3f} "
                     f"{dt:.1f}s ({tok_s:.0f} tok/s) peak={peak:.1f}GB seen={tokens_seen/1e6:.2f}M",
@@ -276,7 +276,7 @@ def main():
                 if score < best_score:
                     best_score = score
                     model.save_loopus_checkpoint(
-                        os.path.join(a.output_dir, "v25_sft_best.pt"),
+                        os.path.join(a.output_dir, "loopus_adapter.pt"),
                         meta={"step": g_step, "tokens_seen": tokens_seen, "val_4k": v4, "val_8k": v8},
                     )
                     print(f"  >>> Saved new BEST checkpoint (avg K{a.train_loops} NLL={score:.4f})", flush=True)
@@ -286,11 +286,11 @@ def main():
             log_f.flush()
 
     model.save_loopus_checkpoint(
-        os.path.join(a.output_dir, "v25_sft_final.pt"),
+        os.path.join(a.output_dir, "loopus_adapter_final.pt"),
         meta={"step": g_step, "tokens_seen": tokens_seen, "wall_min": (time.time() - t_all) / 60.0},
     )
     log_f.close()
-    print(f"\n[LoopUS V2.5-SFT] DONE in {(time.time()-t_all)/60:.1f} min! Checkpoints in {a.output_dir}", flush=True)
+    print(f"\n[LoopUS-SFT] DONE in {(time.time()-t_all)/60:.1f} min! Checkpoints in {a.output_dir}", flush=True)
 
 
 if __name__ == "__main__":

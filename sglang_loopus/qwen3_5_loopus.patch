@@ -1,0 +1,247 @@
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 15e031db14..68210440ee 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -103,6 +103,12 @@ from sglang.srt.layers.quantization.utils import validate_quant_param_compatibil
+ from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+ from sglang.srt.layers.rotary_embedding import get_rope
++from sglang.srt.models.qwen3_5_loopus import (
++    LoopUSRuntime,
++    get_loopus_env,
++    is_loopus_core_virtual_layer,
++    map_physical_name_to_virtual_names,
++)
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+ from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+ from sglang.srt.layers.utils.layer_list import make_pp_layers
+@@ -1170,7 +1176,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
+         # GDN layers need both bf16 (for the small in_proj_ba gating
+         # projection) and a quantized tuple only when in_proj_qkvz can consume
+         # it. Otherwise, stay on the plain AR+RMSNorm path.
+-        accepts_fp8_input = _linear_accepts_fp8_tuple(self.linear_attn.in_proj_qkvz)
++        accepts_fp8_input = _linear_accepts_fp8_tuple(
++            self.linear_attn.in_proj_qkvz
++        ) and not is_loopus_core_virtual_layer(layer_id)
+         boundary_fusions = _layer_fusions(config, is_nextn)
+         # A subclass that brings its own residual builds the stages itself.
+         if build_stages:
+@@ -1402,7 +1410,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+ 
+         # Standard attention layers benefit from a fused quant epilogue only
+         # when qkv_proj can consume the returned quantized tuple.
+-        accepts_fp8_input = _linear_accepts_fp8_tuple(self.qkv_proj)
++        accepts_fp8_input = _linear_accepts_fp8_tuple(
++            self.qkv_proj
++        ) and not is_loopus_core_virtual_layer(layer_id)
+         boundary_fusions = _layer_fusions(config, is_nextn)
+         # A subclass that brings its own residual builds the stages itself.
+         if build_stages:
+@@ -1855,6 +1865,22 @@ class Qwen3_5ForCausalLM(nn.Module):
+             self.norm = PPMissingLayer()
+ 
+         self.layers_to_capture = []
++        self._loopus: Optional[LoopUSRuntime] = None
++
++    def install_loopus_from_env(self) -> None:
++        env = get_loopus_env()
++        if env is None:
++            return
++        ckpt_path, num_loops = env
++        device = next(self.parameters()).device
++        rt = LoopUSRuntime(
++            ckpt_path=ckpt_path,
++            num_loops=num_loops,
++            hidden_size=self.hidden_size,
++            device=device,
++        )
++        rt.install_lora_hooks(self.layers)
++        self._loopus = rt
+ 
+     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
+         """Embedding sharding hook for models reusing this backbone."""
+@@ -1944,6 +1970,9 @@ class Qwen3_5ForCausalLM(nn.Module):
+             )
+ 
+         aux_hidden_states = AuxHiddenStateList()
++        loopus = self._loopus
++        loopus_h0 = None
++        loopus_h_prev = None
+         # Pass through decoder layers
+         for layer_idx in range(self.start_layer, self.end_layer):
+             layer = self.layers[layer_idx]
+@@ -1959,6 +1988,38 @@ class Qwen3_5ForCausalLM(nn.Module):
+                     else None,
+                 )
+ 
++            if loopus is not None:
++                ls = loopus.loop_start
++                cl = loopus.core_len
++                if layer_idx == ls - 1:
++                    loopus_h0 = residual_batch.fold(hidden_states, forward_batch)
++                    if loopus.share_lora_k1:
++                        h_in = loopus_h0 + loopus.step_embed.weight[0].to(loopus_h0.dtype)
++                    else:
++                        h_in = loopus_h0
++                    hidden_states = residual_batch.set_written(h_in, forward_batch)
++                elif layer_idx >= ls and (layer_idx - ls + 1) % cl == 0:
++                    pass_idx = (layer_idx - ls + 1) // cl  # 1..K
++                    if pass_idx <= loopus.num_loops:
++                        u_p = residual_batch.fold(hidden_states, forward_batch)
++                        if pass_idx == 1:
++                            loopus_h_prev = u_p
++                        else:
++                            g_out = loopus.out_gate(loopus_h_prev, u_p)
++                            loopus_h_prev = loopus_h_prev + g_out * (u_p - loopus_h_prev)
++                        if pass_idx < loopus.num_loops:
++                            g_in = loopus.in_gate(loopus_h0, loopus_h_prev)
++                            h_in = (
++                                loopus_h0
++                                + g_in * (loopus_h_prev - loopus_h0)
++                                + loopus.step_embed.weight[pass_idx].to(loopus_h0.dtype)
++                            )
++                            hidden_states = residual_batch.set_written(h_in, forward_batch)
++                        else:
++                            hidden_states = residual_batch.set_written(
++                                loopus_h_prev, forward_batch
++                            )
++
+             # Process deepstack embeddings if provided
+             if (
+                 input_deepstack_embeds is not None
+@@ -2482,6 +2543,11 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         loaded_params: Set[str] = set()
+         params_dict = dict(self.named_parameters(remove_duplicate=False))
+         bare_backbone = False
++        loopus_env = get_loopus_env()
++        loopus_k = loopus_env[1] if loopus_env is not None else 1
++        import os as _os
++        loopus_start = int(_os.environ.get("SGLANG_LOOPUS_START", "24"))
++        loopus_core_len = int(_os.environ.get("SGLANG_LOOPUS_CORE_LEN", "16"))
+         for name, loaded_weight in weights:
+             if "rotary_emb.inv_freq" in name:
+                 continue
+@@ -2510,64 +2576,71 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                         lm_head_param, "weight_loader", default_weight_loader
+                     )
+                     weight_loader(lm_head_param, loaded_weight)
+-            layer_id = get_layer_id(name)
+-            if (
+-                layer_id is not None
+-                and hasattr(self, "start_layer")
+-                and (layer_id < self.start_layer or layer_id >= self.end_layer)
+-            ):
+-                continue
+ 
+-            for param_name, weight_name, shard_id in stacked_params_mapping:
+-                if weight_name not in name:
++            target_names = (
++                map_physical_name_to_virtual_names(
++                    name, loopus_start, loopus_core_len, loopus_k
++                )
++                if loopus_env is not None and loopus_k > 1
++                else [name]
++            )
++            for name in target_names:
++                layer_id = get_layer_id(name)
++                if (
++                    layer_id is not None
++                    and hasattr(self, "start_layer")
++                    and (layer_id < self.start_layer or layer_id >= self.end_layer)
++                ):
+                     continue
+ 
+-                if "visual" in name or "mlp.experts" in name:
+-                    continue
++                for param_name, weight_name, shard_id in stacked_params_mapping:
++                    if weight_name not in name:
++                        continue
+ 
+-                name = name.replace(weight_name, param_name)
+-                validate_quant_param_compatibility(name, params_dict)
+-                # Skip loading extra bias for GPTQ models.
+-                if name.endswith(".bias") and name not in params_dict:
+-                    continue
+-                # Skip layers on other devices.
+-                # if is_pp_missing_parameter(name, self):
+-                #     continue
+-                if name not in params_dict:
+-                    continue
+-                param = params_dict[name]
+-                weight_loader = getattr(param, "weight_loader")
+-                weight_loader(param, loaded_weight, shard_id)
+-                break
+-            else:
+-                if "visual" in name:
+-                    # adapt to VisionAttention
+-                    name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
+-                    name = name.replace(r"model.visual.", r"visual.")
++                    if "visual" in name or "mlp.experts" in name:
++                        continue
+ 
+-                validate_quant_param_compatibility(name, params_dict)
+-                # print(name, loaded_weight.shape)
+-                # Skip loading extra bias for GPTQ models.
+-                if name.endswith(".bias") and name not in params_dict:
+-                    continue
+-                if name not in params_dict:
+-                    logger.warning(f"Parameter {name} not found in params_dict")
+-                    continue
+-                param = params_dict[name]
++                    name = name.replace(weight_name, param_name)
++                    validate_quant_param_compatibility(name, params_dict)
++                    # Skip loading extra bias for GPTQ models.
++                    if name.endswith(".bias") and name not in params_dict:
++                        continue
++                    if name not in params_dict:
++                        continue
++                    param = params_dict[name]
++                    weight_loader = getattr(param, "weight_loader")
++                    weight_loader(param, loaded_weight, shard_id)
++                    break
++                else:
++                    if "visual" in name:
++                        # adapt to VisionAttention
++                        name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
++                        name = name.replace(r"model.visual.", r"visual.")
+ 
+-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+-                weight_loader(param, loaded_weight)
+-                if (
+-                    self.config.tie_word_embeddings
+-                    and name == "model.embed_tokens.weight"
+-                    and (_is_cpu and _is_amx_available)
+-                ):
+-                    param_lm_head = params_dict["lm_head.weight"]
+-                    weight_loader = getattr(
+-                        param_lm_head, "weight_loader", default_weight_loader
+-                    )
+-                    weight_loader(param_lm_head, loaded_weight)
+-            loaded_params.add(name)
++                    validate_quant_param_compatibility(name, params_dict)
++                    # Skip loading extra bias for GPTQ models.
++                    if name.endswith(".bias") and name not in params_dict:
++                        continue
++                    if name not in params_dict:
++                        logger.warning(f"Parameter {name} not found in params_dict")
++                        continue
++                    param = params_dict[name]
++
++                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
++                    weight_loader(param, loaded_weight)
++                    if (
++                        self.config.tie_word_embeddings
++                        and name == "model.embed_tokens.weight"
++                        and (_is_cpu and _is_amx_available)
++                    ):
++                        param_lm_head = params_dict["lm_head.weight"]
++                        weight_loader = getattr(
++                            param_lm_head, "weight_loader", default_weight_loader
++                        )
++                        weight_loader(param_lm_head, loaded_weight)
++                loaded_params.add(name)
++        if loopus_env is not None:
++            self.model.install_loopus_from_env()
+         if bare_backbone and self.pp_group.is_last_rank:
+             self._load_decision_readout()
+             loaded_params.add("lm_head.weight")

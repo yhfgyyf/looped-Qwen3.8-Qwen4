@@ -1,4 +1,4 @@
-# loop-Qwen
+# looped-Qwen3.8-27B
 
 **面向 Qwen3.5 / Qwen3.8 FP8 混合架构（GatedDeltaNet + Attention）的 LoopUS 循环潜空间推理后训练与 SGLang 原生推理加速框架**
 
@@ -9,7 +9,7 @@
 [![ModelScope Adapter](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
 [![SGLang](https://img.shields.io/badge/SGLang-Native_FP8_LoopUS-orange.svg)](sglang_loopus/)
 
-`loop-Qwen` 支持在 **单张 96 GB GPU** 上将预训练 **Qwen3.5 / Qwen3.8-27B-FP8**（64 层混合架构，每组 3×GatedDeltaNet + 1×Full Attention）后训练改造为 **循环深度推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、Radix 前缀缓存、每轮独立 KV/GDN 状态槽与 CUDA Graph 满速推理（`K=3` 实测 **~390 tok/s**，与 PyTorch 逐 token 严格一致）。
+`looped-Qwen3.8-27B` 支持在 **单张 96 GB GPU** 上将预训练 **Qwen3.5 / Qwen3.8-27B-FP8**（64 层混合架构，每组 3×GatedDeltaNet + 1×Full Attention）后训练改造为 **循环深度推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、Radix 前缀缓存、每轮独立 KV/GDN 状态槽与 CUDA Graph 满速推理（`K=3` 实测 **~390 tok/s**，与 PyTorch 逐 token 严格一致）。
 
 ### 预训练适配器权重下载
 
@@ -108,7 +108,7 @@
 ## 目录结构
 
 ```text
-loop-Qwen/
+looped-Qwen3.8-27B/
 ├── loopus/                        # 训练与评测核心包
 │   ├── fp8_linear.py              # 在线 FP8 块级反量化与 LoRA 包装层
 │   ├── loopus_model.py            # LoopUSQwen35 核心（SelectiveGate、SFT、解析 RLVR、Seq-GRPO）

@@ -1,4 +1,4 @@
-# loop-Qwen
+# looped-Qwen3.8-27B
 
 **Recurrent-Depth Latent Reasoning (LoopUS) Post-Training & Native SGLang FP8 Serving for Qwen3.5 / Qwen3.8 Hybrid Models**
 
@@ -9,7 +9,7 @@
 [![ModelScope Adapter](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
 [![SGLang](https://img.shields.io/badge/SGLang-Native_FP8_LoopUS-orange.svg)](sglang_loopus/)
 
-`loop-Qwen` equips a pretrained **Qwen3.5 / Qwen3.8-27B-FP8** hybrid model (3 GatedDeltaNet + 1 Full Attention per group, 64 layers) with **recurrent-depth latent reasoning (LoopUS)** on a **single 96 GB GPU**, and serves it natively in **SGLang** with FP8 kernels, Radix Prefix Caching, independent per-pass KV/GDN caches, and CUDA Graphs (**~390 tok/s at `K=3`**, bit-level parity with PyTorch).
+`looped-Qwen3.8-27B` equips a pretrained **Qwen3.5 / Qwen3.8-27B-FP8** hybrid model (3 GatedDeltaNet + 1 Full Attention per group, 64 layers) with **recurrent-depth latent reasoning (LoopUS)** on a **single 96 GB GPU**, and serves it natively in **SGLang** with FP8 kernels, Radix Prefix Caching, independent per-pass KV/GDN caches, and CUDA Graphs (**~390 tok/s at `K=3`**, bit-level parity with PyTorch).
 
 ### Pretrained Adapter Weights
 
@@ -108,7 +108,7 @@ To disentangle **SFT/LoRA gains** (`K=1` vs Base) from **pure recurrent-loop gai
 ## Repository Structure
 
 ```text
-loop-Qwen/
+looped-Qwen3.8-27B/
 ├── loopus/                        # Core PyTorch training & evaluation package
 │   ├── fp8_linear.py              # On-the-fly blockwise FP8 dequantization + LoRA wrapper
 │   ├── loopus_model.py            # LoopUSQwen35 (SelectiveGate, SFT, Analytical RLVR, Seq-GRPO)

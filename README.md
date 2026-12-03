@@ -68,16 +68,30 @@ Input Tokens
 
 ## Benchmark Results (`Qwen3.8-27B-FP8`, Single 96 GB GPU)
 
-### 1. Released Adapter Evaluation (`yhfgyyf/loop-Qwen3.8-27B-FP8`, Paired vs Frozen Base)
+### 1. Released Adapter Evaluation & Ablation (`yhfgyyf/loop-Qwen3.8-27B-FP8`)
 
-| Benchmark | Base `Qwen3.8-27B-FP8` | **`loop-Qwen3.8-27B-FP8` (`K=3`)** | Delta |
-|---|---:|---:|---:|
-| **BeyondAIME** (100, Olympiad Math, `think=True, 4k`) | 12.00% | **16.00%** | **+4.00 pp (+33% rel)** |
-| **LiveCodeBench v6 Hard** (80, `think=False`) | 12.50% | **15.00%** | **+2.50 pp** |
-| **BigCodeBench-Hard** (Env-Valid 123) | 30.89% | **32.52%** | **+1.63 pp** |
-| **LiveCodeBench v6 Medium** (52, `think=True, 4k`) | 42.31% | **42.31%** | +0.00 pp |
-| **HLE-Text-MC** (513, 100% OOD Direct) | 12.48% (`lp=-3.24`) | **K2 13.06%** (`Δlp +0.66`) | **+0.58 pp** |
-| **SuperGPQA-Hard** (1,000, Held-Out Direct) | 23.10% (`lp=-2.27`) | **LoopCD_K2 24.20%** (`Δlp +0.14`) | **+1.10 pp** |
+To disentangle **SFT/LoRA gains** (`K=1` vs Base) from **pure recurrent-loop gains** (`K=3` vs `K=1` using identical weights), all benchmarks are evaluated under strictly paired settings:
+
+#### A. Code & Olympiad Math Generation (475 items total, Native SGLang FP8)
+
+| Benchmark | Base `Qwen3.8-27B-FP8` | `LoopUS (K=1, No Loop)` | **`LoopUS (K=3, Looped)`** | Pure SFT (`K1 - Base`) | **Pure Loop (`K3 - K1`)** |
+|---|---:|---:|---:|---:|---:|
+| **BeyondAIME** (100, Olympiad Math, `think=T, 4k`) | 12.00% (12) | 15.00% (15) | **16.00% (16)** | +3.00% | **+1.00%** |
+| **LiveCodeBench v6 Hard** (80, `think=F`) | 12.50% (10) | 11.25% (9) | **15.00% (12)** | -1.25% | **+3.75%** |
+| **LiveCodeBench v6 All** (175, `think=F`) | **44.00% (77)** | 39.43% (69) | 41.71% (73) | -4.57% | **+2.29%** |
+| **LiveCodeBench v6 Medium** (52, `think=T, 4k`) | 42.31% (22) | 40.38% (21) | **42.31% (22)** | -1.92% | **+1.92%** |
+| **BigCodeBench-Hard** (Env-Valid 124 / All 148) | 30.65% (38) | 31.45% (39) | **32.26% (40)** | +0.81% | **+0.81%** |
+| **Combined Generative Suite (`n=475`)** | 31.37% (149) | 30.32% (144) | **31.79% (151)** | -1.05% | **+1.47% (4/4 positive)** |
+
+#### B. Direct Science Multiple-Choice (1,513 items total, PyTorch Paired)
+
+| Benchmark | Base `Qwen3.8-27B-FP8` | `LoopUS (K=1, No Loop)` | `LoopUS (K=2)` | `LoopUS (K=3)` | Pure SFT (`K1 - Base`) | Pure Loop (`K2/K3 - K1`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **HLE-Text-MC** (513, 100% OOD) | 12.48% (`lp=-3.24`) | 12.28% (`lp=-2.61`) | **13.06%** | 12.28% (`lp=-2.58`) | -0.19% (`Δlp +0.630`) | `K2 +0.78%`, `Δlp +0.028` |
+| **SuperGPQA-Hard** (1,000, Held-Out) | 23.10% (`lp=-2.27`) | 23.70% (`lp=-2.15`) | 23.70% | 23.60% *(LoopCD_K2 **24.20%**)* | +0.60% (`Δlp +0.120`) | `LoopCD_K2 +0.50%`, `Δlp +0.022` |
+| **Combined Science (`n=1,513`)** | 19.50% (295) | 19.83% (300) | **20.09% (304)** *(LoopCD **20.22%**)* | 19.76% (299) | +0.33% (`Δlp +0.293`) | `K2 +0.26%` / `LoopCD +0.40%`, `Δlp +0.024` |
+
+> **Takeaway**: **SFT (`K=1`)** drives most of the distribution/calibration gain on Olympiad Math (`BeyondAIME +3.00%`) and Science gold log-probability (`Δlp +0.293`), while **Recurrent Looping (`K=1 → K=3`)** delivers **4/4 strictly positive gains** across all code and math generation benchmarks (`+1.47%` combined, `+3.75%` on `LCB-v6 Hard`), turning the combined generative suite from `-1.05%` (`K=1`) into a net gain over the base model (`31.37% → 31.79%`).
 
 ### 2. SGLang Native FP8 Serving Performance (1× RTX PRO 6000 Blackwell 96 GB)
 

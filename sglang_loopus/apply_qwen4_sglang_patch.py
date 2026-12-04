@@ -1,0 +1,190 @@
+"""Idempotent installer for SGLang native Qwen4-Exp LoopUS runtime and </think> parser fix.
+
+Installs:
+  1. `python/sglang/srt/models/qwen4_exp_loopus.py`
+  2. Minimal surgical hooks in `python/sglang/srt/models/qwen4_exp.py`
+     (activates ONLY when `SGLANG_QWEN4_LOOPUS_CKPT` is set; zero overhead otherwise).
+  3. Special-token preservation in `python/sglang/srt/entrypoints/openai/serving_chat.py`
+     so `--reasoning-parser qwen3` keeps `</think>` when the tokenizer marks it special (Qwen4).
+"""
+import argparse
+import os
+import shutil
+import sys
+
+
+def patch_qwen4_exp(path: str) -> None:
+    src = open(path, "r", encoding="utf-8").read()
+    if "install_qwen4_loopus_from_env" in src:
+        print("  -> qwen4_exp.py already patched (install_qwen4_loopus_from_env detected). Skipping.")
+        return
+
+    # 1. Attribute + loader method on Qwen4ExpModel
+    anchor_init = (
+        "        self.hyper_connection_mixer = (\n"
+        "            GatedResidual(hc_config, use_combine=False)\n"
+        "            if self.pp_group.is_last_rank\n"
+        "            else PPMissingLayer()\n"
+        "        )\n"
+    )
+    add_init = anchor_init + '''        self._qwen4_loopus = None
+
+    def install_qwen4_loopus_from_env(self) -> None:
+        from sglang.srt.models.qwen4_exp_loopus import (
+            Qwen4LoopUSRuntime,
+            get_qwen4_loopus_ckpt,
+        )
+
+        ckpt_path = get_qwen4_loopus_ckpt()
+        if ckpt_path is None:
+            return
+        device = next(self.parameters()).device
+        rt = Qwen4LoopUSRuntime(
+            ckpt_path=ckpt_path,
+            hidden_size=self.hidden_size,
+            hc_count=self.hc_count,
+            device=device,
+        )
+        rt.merge_core_lora_into_bf16_layers(self.layers)
+        self._qwen4_loopus = rt
+'''
+    assert anchor_init in src, "Anchor 1 (hyper_connection_mixer) not found in qwen4_exp.py"
+    src = src.replace(anchor_init, add_init, 1)
+
+    # 2. Step-0 embedding injection in _forward_plain_real_layers (for K=1 ablation / serving)
+    anchor_plain = (
+        "        normalized_input = None\n"
+        "        for i in range(self.start_layer, real_end):\n"
+        "            layer = self.layers[i]\n"
+    )
+    add_plain = (
+        "        normalized_input = None\n"
+        "        loopus = self._qwen4_loopus\n"
+        "        for i in range(self.start_layer, real_end):\n"
+        "            layer = self.layers[i]\n"
+        "            if loopus is not None and i == loopus.loop_start:\n"
+        "                h_cur = hidden_states\n"
+        "                if h_cur.shape[-1] != self.hc_count * self.hidden_size:\n"
+        "                    h_cur = layer._widen_streams(h_cur)\n"
+        "                h_in = h_cur + loopus.step_embed.weight[0].to(h_cur.dtype)\n"
+        "                hidden_states = residual_batch.set_written(h_in, forward_batch)\n"
+        "                normalized_input = None\n"
+    )
+    assert anchor_plain in src, "Anchor 2 (_forward_plain_real_layers) not found in qwen4_exp.py"
+    src = src.replace(anchor_plain, add_plain, 1)
+
+    # 3. SelectiveGate recurrent passes in _forward_loop_schedule (for K>=2 serving)
+    anchor_loop = (
+        "            assert isinstance(hidden_states, torch.Tensor)\n"
+        "            # Layer 0 widens [T, H] -> [T, 4*H] on its first pass; ensure x matches.\n"
+        "            first_layer = self.layers[unit.passes[0][0]]\n"
+    )
+    add_loop = anchor_loop + '''            if self._qwen4_loopus is not None:
+                rt = self._qwen4_loopus
+                h0 = (
+                    first_layer._widen_streams(hidden_states)
+                    if hidden_states.shape[-1] != self.hc_count * self.hidden_size
+                    else hidden_states
+                )
+                h_prev = None
+                for p, ids in enumerate(unit.passes):
+                    if p == 0:
+                        h_in = h0 + rt.step_embed.weight[0].to(h0.dtype)
+                    else:
+                        g_in = rt.in_gate(h0, h_prev)
+                        h_in = (
+                            h0
+                            + g_in * (h_prev - h0)
+                            + rt.step_embed.weight[p].to(h0.dtype)
+                        )
+                    hidden_states = residual_batch.set_written(h_in, forward_batch)
+                    normalized_input = None
+                    for j, idx in enumerate(ids):
+                        next_norm = (
+                            self.layers[ids[j + 1]].attn_hyper_connection.hc_norm
+                            if j + 1 < len(ids)
+                            else None
+                        )
+                        hidden_states, normalized_input = self._loop_run_layer(
+                            idx, hidden_states, normalized_input, next_norm, ctx
+                        )
+                    u_k = hidden_states
+                    if p == 0:
+                        h_prev = u_k
+                    else:
+                        g_out = rt.out_gate(h_prev, u_k)
+                        h_prev = h_prev + g_out * (u_k - h_prev)
+                hidden_states = residual_batch.set_written(h_prev, forward_batch)
+                normalized_input = None
+                continue
+'''
+    assert anchor_loop in src, "Anchor 3 (_forward_loop_schedule) not found in qwen4_exp.py"
+    src = src.replace(anchor_loop, add_loop, 1)
+
+    # 4. Call install_qwen4_loopus_from_env() right before finalize_fused_in_proj()
+    anchor_load = (
+        "        for module in self.modules():\n"
+        "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+        "                module.finalize_fused_in_proj()\n"
+    )
+    add_load = "        self.model.install_qwen4_loopus_from_env()\n\n" + anchor_load
+    assert anchor_load in src, "Anchor 4 (finalize_fused_in_proj) not found in qwen4_exp.py"
+    src = src.replace(anchor_load, add_load, 1)
+
+    open(path, "w", encoding="utf-8").write(src)
+    print("  -> Patched qwen4_exp.py cleanly!")
+
+
+def patch_serving_chat(path: str) -> None:
+    if not os.path.isfile(path):
+        print(f"  -> Warning: {path} not found, skipping reasoning special-token patch.")
+        return
+    src = open(path, "r", encoding="utf-8").read()
+    if '"</think>" in getattr(self.tokenizer_manager.tokenizer' in src:
+        print("  -> serving_chat.py already patched for Qwen4 </think> special token. Skipping.")
+        return
+
+    anchor = (
+        '        elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:\n'
+        "            request.skip_special_tokens = False\n"
+    )
+    replacement = (
+        anchor
+        + "        elif (\n"
+        + '            self.reasoning_parser in ("qwen3", "qwen3-thinking")\n'
+        + '            and "</think>" in getattr(self.tokenizer_manager.tokenizer, "all_special_tokens", ())\n'
+        + "        ):\n"
+        + "            request.skip_special_tokens = False\n"
+    )
+    if anchor in src:
+        src = src.replace(anchor, replacement, 1)
+        open(path, "w", encoding="utf-8").write(src)
+        print("  -> Patched serving_chat.py cleanly for Qwen4 </think> special token!")
+    else:
+        print("  -> Warning: anchor not found in serving_chat.py; pass skip_special_tokens=False manually if needed.")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sglang_dir", type=str, required=True)
+    args = ap.parse_args()
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    models_dir = os.path.join(args.sglang_dir, "python", "sglang", "srt", "models")
+    qwen4_py = os.path.join(models_dir, "qwen4_exp.py")
+    if not os.path.isfile(qwen4_py):
+        print(f"  -> {qwen4_py} not found (this SGLang checkout may not include Qwen4-Exp yet). Skipping Qwen4 patch.")
+        sys.exit(0)
+
+    dst_rt = os.path.join(models_dir, "qwen4_exp_loopus.py")
+    shutil.copy2(os.path.join(here, "qwen4_exp_loopus.py"), dst_rt)
+    print(f"  -> Installed {dst_rt}")
+
+    patch_qwen4_exp(qwen4_py)
+    patch_serving_chat(
+        os.path.join(args.sglang_dir, "python", "sglang", "srt", "entrypoints", "openai", "serving_chat.py")
+    )
+
+
+if __name__ == "__main__":
+    main()

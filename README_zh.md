@@ -1,54 +1,47 @@
-# looped-Qwen3.8-27B
+# looped-Qwen3.8-Qwen4
 
-**面向 Qwen3.5 / Qwen3.8 FP8 混合架构（GatedDeltaNet + Attention）的 LoopUS 循环潜空间推理后训练与 SGLang 原生推理加速框架**
+**面向 `Qwen3.8-27B-FP8`（64 层稠密混合架构）与 `Qwen4-35B-A3B-FP8`（40 层 MoE + 4-Stream mHC + 内存常驻 N-gram）的 LoopUS 循环潜空间推理后训练与 SGLang 原生推理加速框架**
 
 [English](README.md) | [中文说明](README_zh.md)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![HuggingFace Adapter](https://img.shields.io/badge/HuggingFace-loop--Qwen3.8--27B--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8)
-[![ModelScope Adapter](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
+[![HF Qwen3.8](https://img.shields.io/badge/HuggingFace-loop--Qwen3.8--27B--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8)
+[![HF Qwen4](https://img.shields.io/badge/HuggingFace-loop--Qwen4--35B--A3B--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
+[![MS Qwen3.8](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
+[![MS Qwen4](https://img.shields.io/badge/ModelScope-loop--Qwen4--35B--A3B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
 [![SGLang](https://img.shields.io/badge/SGLang-Native_FP8_LoopUS-orange.svg)](sglang_loopus/)
 
-`looped-Qwen3.8-27B` 支持在 **单张 96 GB GPU** 上将预训练 **Qwen3.5 / Qwen3.8-27B-FP8**（64 层混合架构，每组 3×GatedDeltaNet + 1×Full Attention）后训练改造为 **循环深度推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、Radix 前缀缓存、每轮独立 KV/GDN 状态槽与 CUDA Graph 满速推理（`K=3` 实测 **~390 tok/s**，与 PyTorch 逐 token 严格一致）。
+`looped-Qwen3.8-Qwen4` 支持在 **单张 96 GB GPU** 上将预训练 FP8 模型后训练改造为 **循环深度潜空间推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、每轮独立 KV/GDN 状态槽、Radix 前缀缓存与 CUDA Graph 满速推理：
+
+- **`Qwen3.8-27B-FP8`**（64 层稠密混合架构，每组 3×GatedDeltaNet + 1×Full Attention）：核心循环段 `L24..39`（`42.98M` 可训练参数，适配器 ~164 MB），SGLang `K=3` 吞吐 **~390 tok/s**。
+- **`Qwen4-35B-A3B-FP8`**（40 层 MoE 256 选 8 + 4-stream mHC + QSA/GatedDeltaNet + L1 PLE N-gram）：将 **20.48 GB PLE N-gram 表 100% 常驻主机 CPU 内存（GPU 显存占 0 MB）**，单卡 96 GB 训练峰值仅 `64.3 GB`（`~745 tok/s`），SGLang 推理权重仅 `36.80 GB` 且 BF16 Core LoRA 加载期零开销融合，`K=1` 吞吐 **~1,100 tok/s**、`K=3` 吞吐 **~625 tok/s**。
 
 ### 预训练适配器权重下载
 
-| 平台 | 模型仓库 | 地址 |
-|---|---|---|
-| **HuggingFace** | `yhfgyyf/loop-Qwen3.8-27B-FP8` | https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8 |
-| **ModelScope（魔搭）** | `yhfgyyf/loop-Qwen3.8-27B-FP8` | https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8 |
+| 基座模型 | 架构与循环段 | 适配器体积 | HuggingFace | ModelScope（魔搭） |
+|---|---|---:|---|---|
+| `Qwen3.8-27B-FP8` | 64L 稠密混合（核心 `L24..39`） | 164 MB | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8) | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8) |
+| `Qwen4-35B-A3B-FP8` | 40L MoE + mHC + CPU N-gram（核心 `L12..27`） | 126 MB | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8) |
 
 ---
 
-## 核心特性
-
-- **单卡 96 GB 训 27B FP8**：在线块级 FP8 反量化（`loopus/fp8_linear.py`）+ FP32 主权重训练门控（`in_gate` / `out_gate` / `step_embed`）与核心共享 LoRA（`r=16`，仅 `42.98M` 可训练参数，适配器体积 ~164 MB），实测支持 **`4k: B=4（峰值 69.7 GB, 580 tok/s）`** 与 **`8k: B=2（峰值 68.7 GB, 580 tok/s）`**。
-- **LoopUS SFT 训练配方**：
-  - **跨轮共享核心 LoRA（`share_lora_k1=True`）**：确保 $K=1 \to 2 \to 3 \to 4$ 的纯粹循环深度扩展收益。
-  - **难 Token 聚焦 + 渐进深度 Margin**：对 $K=1$ 损失最高的 Top-25% 难 token 施加 $4\times$ 权重，叠加单调深度约束 $\text{ReLU}(\ell_k - \text{sg}(\ell_{k-1}) + m)$。
-  - **均匀基座 KL 锚定**：$\text{KL}(p_{\text{ref}} \| p_{k=1})$ 全程稳定在 `0.05–0.08`，零语风崩塌。
-  - **严格思考模板洁癖**：严禁剥离 `<think>` 伪造短直答，打包后强制校验 `bad_nonthink = 0`。
-- **可选解析 STEM RLVR**：精确 Rao-Blackwellized 解析 GRPO + 选项排序 Margin + 跨深度 Margin + 4k SFT 回放（`loopus/train_rlvr.py`）。
-- **SGLang 原生 LoopUS 推理引擎**：
-  - 未设置 `SGLANG_LOOPUS_CKPT` 环境变量时零侵入、零开销。
-  - 0 MB 额外磁盘占用生成虚拟 $K$ 轮模型目录（`scripts/prepare_virtual_model.py`），每轮循环自动分配独立的 RadixAttention KV Cache 与 GatedDeltaNet `conv1d/ssm` 状态槽。
-  - 通过 PyTorch 严格对齐验证（**5/5 argmax + 32 token 贪心解码 100% 逐 token 一致**）。
-
----
-
-## 循环架构示意
+## 循环架构与训练配方
 
 ```text
 输入 Token
      │
      ▼
-┌────────────────────────────┐
-│  编码段 (Layers 0 .. 23)    │  (冻结 FP8，仅跑 1 次 -> 锚点 h0)
-└────────────┬───────────────┘
+┌───────────────────────────────────────────────────────────┐
+│  冻结编码段（仅跑 1 次 -> 锚点 h0）                         │
+│  • Qwen3.8-27B : Layers 0..23  (FP8)                      │
+│  • Qwen4-35B   : Layers 0..11  (FP8 MoE + L1 CPU N-gram)  │
+└────────────┬──────────────────────────────────────────────┘
              │ h0
              ▼
 ┌───────────────────────────────────────────────────────────┐
-│  循环核心段 (Layers 24 .. 39，共享 LoRA r=16)               │
+│  循环核心段（16 层，跨轮共享 Core LoRA r=16, alpha=32）      │
+│  • Qwen3.8-27B : Layers 24..39  (隐藏维 = 5120)            │
+│  • Qwen4-35B   : Layers 12..27  (4-stream mHC = 8192)     │
 │                                                           │
 │  k = 1 :  h1 = Core(h0 + step_embed[0])                   │
 │  k >= 2:  g_in  = in_gate(h0, h_{k-1})                    │
@@ -57,149 +50,168 @@
 │           g_out = out_gate(h_{k-1}, u_k)                  │
 │           h_k   = h_{k-1} + g_out * (u_k - h_{k-1})       │
 └────────────┬──────────────────────────────────────────────┘
-             │ h_K  (推理期可按需切换 K = 1, 2, 3, 4)
+             │ h_K  (推理期可动态切换 K = 1, 2, 3, 4)
              ▼
-┌────────────────────────────┐
-│  解码段 (Layers 40 .. 63)   │  (冻结 FP8，仅跑 1 次 -> logits)
-└────────────────────────────┘
+┌───────────────────────────────────────────────────────────┐
+│  冻结解码段 -> LM Head                                     │
+│  • Qwen3.8-27B : Layers 40..63                            │
+│  • Qwen4-35B   : Layers 28..39 -> hyper_connection_mixer  │
+└───────────────────────────────────────────────────────────┘
 ```
+
+- **跨轮共享核心 LoRA（`share_lora_k1=True`）**：确保 `K=1 → 2 → 3 → 4` 严格剥离“纯 SFT 收益（`K1 - Base`）”与“纯循环深度收益（`K3 - K1`）”。
+- **难 Token 聚焦 + 递进深度 Margin**：对 `K=1` 损失最高的 Top-25% 难 token 施加 `4×` 权重，并加入单调深度约束 $\text{ReLU}(\ell_k - \text{sg}(\ell_{k-1}) + m)$。
+- **均匀基座 KL 锚定**：$\text{KL}(p_{\text{ref}} \| p_{k=1})$ 受控（`kl_coef=0.08`），防止风格漂移。
+- **Qwen4 内存常驻 N-gram + 向量化 QSA**：20.48 GB PLE N-gram 表以 `uint8`（`float8_e4m3fn` 位视图）常驻 CPU 内存，单步仅拷贝 ~8 MB 查表切片上卡；FP8 MoE 专家采用 FP32 确定性累加，QSA 索引器完全向量化提速 `13.7×`。
 
 ---
 
-## 基准实测汇总（`Qwen3.8-27B-FP8`，单卡 96 GB）
+## 跨模型消融实测对比：`Qwen3.8-27B-FP8` vs `Qwen4-35B-A3B-FP8`
 
-### 1. 已发布适配器多领域评测与消融拆解（`yhfgyyf/loop-Qwen3.8-27B-FP8`）
+两个模型使用完全一致的 LoopUS SFT 训练配方（`4k → 8k`，80 步 / 2.62M tokens），并在全部 **6 项基准（共 1,988 题）** 上完成严格配对三组消融：
+- **`Base`**：原版冻结 FP8 模型（`K=1`，无适配器）。
+- **`K1`（仅 SFT）**：加载训练好的 LoopUS 权重但关闭循环（`K=1`）——衡量 **纯 SFT / LoRA 效应（`K1 - Base`）**。
+- **`Loop K3`**：加载完全相同权重并开启 3 轮循环（`K=3`）——衡量 **纯 Loop 循环效应（`K3 - K1`）**。
 
-为精确区分 **纯 SFT/LoRA 收益**（`K=1` 关闭循环 vs 原版）与 **纯 Loop 循环深度收益**（同套权重下 `K=3` vs `K=1`），全部基准均采用严格配对评测：
+### 1. 六项基准对比总表（答对题数与百分比）
 
-#### A. 代码与奥赛数学生成基准（共 475 题，SGLang 原生 FP8 推理）
-
-| 评测基准 | 原版 `Qwen3.8-27B-FP8` | `LoopUS (K=1, 无循环)` | **`LoopUS (K=3, 循环3轮)`** | 纯 SFT 效应 (`K1 - Base`) | **纯 Loop 效应 (`K3 - K1`)** |
-|---|---:|---:|---:|---:|---:|
-| **BeyondAIME**（100 题，奥赛数学 `think=T, 4k`） | 12.00% (12) | 15.00% (15) | **16.00% (16)** | +3.00% | **+1.00%** |
-| **LiveCodeBench v6 Hard**（80 题，`think=F`） | 12.50% (10) | 11.25% (9) | **15.00% (12)** | -1.25% | **+3.75%** |
-| **LiveCodeBench v6 All**（175 题，`think=F`） | **44.00% (77)** | 39.43% (69) | 41.71% (73) | -4.57% | **+2.29%** |
-| **LiveCodeBench v6 Medium**（52 题，`think=T, 4k`） | 42.31% (22) | 40.38% (21) | **42.31% (22)** | -1.92% | **+1.92%** |
-| **BigCodeBench-Hard**（环境完备 124 / 全量 148） | 30.65% (38) | 31.45% (39) | **32.26% (40)** | +0.81% | **+0.81%** |
-| **生成基准 4 项合并（`n=475`）** | 31.37% (149) | 30.32% (144) | **31.79% (151)** | -1.05% | **+1.47%（4/4 全线正向）** |
-
-#### B. 科学直答多选基准（共 1,513 题，PyTorch 精确配对）
-
-| 评测基准 | 原版 `Qwen3.8-27B-FP8` | `LoopUS (K=1, 无循环)` | `LoopUS (K=2)` | `LoopUS (K=3)` | 纯 SFT 效应 (`K1 - Base`) | 纯 Loop 效应 (`K2/K3 - K1`) |
+| 评测基准（题数） | Qwen3.8-27B `Base` | Qwen3.8-27B `K1`（仅 SFT） | Qwen3.8-27B `Loop K3` | Qwen4-35B-A3B `Base` | Qwen4-35B-A3B `K1`（仅 SFT） | Qwen4-35B-A3B `Loop K3` |
 |---|---:|---:|---:|---:|---:|---:|
-| **HLE-Text-MC**（513 题，100% OOD） | 12.48% (`lp=-3.24`) | 12.28% (`lp=-2.61`) | **13.06%** | 12.28% (`lp=-2.58`) | -0.19% (`Δlp +0.630`) | `K2 +0.78%`, `Δlp +0.028` |
-| **SuperGPQA-Hard**（1,000 题，留出） | 23.10% (`lp=-2.27`) | 23.70% (`lp=-2.15`) | 23.70% | 23.60% *(LoopCD_K2 **24.20%**)* | +0.60% (`Δlp +0.120`) | `LoopCD_K2 +0.50%`, `Δlp +0.022` |
-| **科学直答合并（`n=1,513`）** | 19.50% (295) | 19.83% (300) | **20.09% (304)** *(LoopCD **20.22%**)* | 19.76% (299) | +0.33% (`Δlp +0.293`) | `K2 +0.26%` / `LoopCD +0.40%`, `Δlp +0.024` |
+| **BigCodeBench-Hard** (148) | 38 (`25.68%`) | 39 (`26.35%`) | **40 (`27.03%`)** | 36 (`24.32%`) | 33 (`22.30%`) | **39 (`26.35%`)** |
+| **LiveCodeBench v6 All** (175, non-think) | **77 (`44.00%`)** | 69 (`39.43%`) | 73 (`41.71%`) | **69 (`39.43%`)** | 64 (`36.57%`) | 63 (`36.00%`) |
+| └ LCB-v6 Hard (80, non-think) | 10 (`12.50%`) | 9 (`11.25%`) | **12 (`15.00%`)** | **5 (`6.25%`)** | 4 (`5.00%`) | **5 (`6.25%`)** |
+| **LCB-v6 Medium** (52, `think=T`, 4k) | **22 (`42.31%`)** | 21 (`40.38%`) | **22 (`42.31%`)** | 22 (`42.31%`) | 22 (`42.31%`) | **23 (`44.23%`)** |
+| **BeyondAIME** (100, `think=T`, 4k) | 12 (`12.00%`) | 15 (`15.00%`) | **16 (`16.00%`)** | **23 (`23.00%`)** | 14 (`14.00%`) | 15 (`15.00%`) |
+| **生成类 4 项小计** (475) | 149 (`31.37%`) | 144 (`30.32%`) | **151 (`31.79%`)** | **150 (`31.58%`)** | 133 (`28.00%`) | 140 (`29.47%`) |
+| **HLE-Text-MC** (513, 100% OOD) | **64 (`12.48%`)** | 63 (`12.28%`) | 63 (`12.28%`) | **70 (`13.65%`)** | 58 (`11.31%`) | 60 (`11.70%`) *(K4: 66 / 12.87%)* |
+| **SuperGPQA-Hard** (1,000, Held-Out) | 231 (`23.10%`) | **237 (`23.70%`)** | 236 (`23.60%`) | 236 (`23.60%`) | **260 (`26.00%`)** | 259 (`25.90%`) *(K2: 265 / 26.50%)* |
+| **科学多选 2 项小计** (1,513) | 295 (`19.50%`) | **300 (`19.83%`)** | 299 (`19.76%`) | 306 (`20.22%`) | 318 (`21.02%`) | **319 (`21.08%`)** *(K4: 323 / 21.35%)* |
+| **全部 6 项总计** (1,988) | 444 (`22.33%`) | 444 (`22.33%`) | **450 (`22.64%`)** | 456 (`22.94%`) | 451 (`22.69%`) | **459 (`23.09%`)** |
 
-> **消融结论**：**纯 SFT (`K=1`)** 主导奥赛数学基础提升（`BeyondAIME +3.00%`）与科学题 log-prob 校准（`Δlp +0.293`）；而 **纯 Loop 循环深度（`K=1 → K=3`）** 在全部 4 项代码与数学生成基准上实现 **4/4 全线正增益**（合并净增 `+1.47%`，`LCB-v6 Hard +3.75%`），直接将关闭循环时的 `-1.05%` 扭负为正并反超原版基座（`31.37% → 31.79%`）。
+### 2. SFT 效应 vs Loop 效应拆解与核心发现
 
-### 2. SGLang 原生推理性能实测（1× RTX PRO 6000 Blackwell 96 GB）
+| 汇总维度 | 拆解项 | `Qwen3.8-27B-FP8` | `Qwen4-35B-A3B-FP8` |
+|---|---|---:|---:|
+| **生成类总计 (475 题)** | 纯 SFT (`K1 - Base`) | `-1.05%` (`-5` 题) | `-3.58%` (`-17` 题) |
+| | **纯 Loop (`K3 - K1`)** | **`+1.47%` (`+7` 题，4/4 全正)** | **`+1.47%` (`+7` 题，BCB `+4.05%`)** |
+| **科学多选总计 (1,513 题)** | 纯 SFT (`K1 - Base`) | `+0.33%` (`Δlp +0.29`) | **`+0.79%` (`SuperGPQA +2.40%, Δlp +0.98`)** |
+| | **纯 Loop (`K3 / K4 - K1`)** | `-0.07%` (`K2 +0.26%`, `Δlp +0.024`) | **`+0.07% / +0.33%` (`Δlp +0.49`)** |
+| **全部 6 项总计 (1,988 题)** | **净增益 (`Loop K3 - Base`)** | **`+0.30%` (`+6` 题)** | **`+0.15%` (`+3` 题)** |
 
-| 指标 | 原版 `Qwen3.8-27B-FP8` (64层) | **`loop-Qwen3.8-27B-FP8` (`K=3`, 96 虚拟层)** |
+- **生成式代码与推理任务上，Loop 跨架构稳定正向且幅度高度一致**：在 475 道生成题上，纯 SFT（`K1 - Base`）在两个模型上均为负向（`-1.05%` 与 `-3.58%`），而 **纯 Loop（`K3 - K1`）在稠密 27B 与稀疏 35B-A3B MoE 上均带来完全一致的 `+1.47%`（+7 题）净提升**，其中 `Qwen4` 在 `BigCodeBench-Hard` 上纯 Loop 拉升达 **`+4.05%`**（超越原版 `+2.03%`），`Qwen3.8` 在 `LCB-v6 Hard` 上纯 Loop 拉升达 **`+3.75%`**。
+- **Qwen4 BeyondAIME 纯 SFT 掉点原因**：`Qwen4-35B-A3B` 底座本身已具很强的 RL 数学推理能力（原版 `23%` 远超 Qwen3.8 的 `12%`），离策略 SFT 拉长了思维链导致 4k 预算截断率从 `76%` 升至 `84%`；即便在此逆风下，开启 Loop 仍较 `K1` 提升 `+1.00%`。
+- **Qwen4 科学直答深度校准更强**：在 1,513 题科学直答上，Qwen4 纯 Loop 带来 **`Δlp = +0.49`**（约为 Qwen3.8 的 20 倍），且零样本深度外推 `K=4` 将 100% OOD 的 `HLE-513` 较 `K1` 拉升 **`+1.56%`**，科学直答总分达 **`21.35%`（`+1.12%` vs Base）**。
+
+### 3. SGLang 原生推理性能实测（1× RTX PRO 6000 Blackwell 96 GB）
+
+| 指标 | `Qwen3.8-27B-FP8` (`Base` / `Loop K=3`) | `Qwen4-35B-A3B-FP8` (`Base` / `SFT K=1` / `Loop K=3`) |
 |---|---:|---:|
-| 模型权重显存 / 加载耗时 | 28.47 GB / 2.97 s | 39.97 GB / 4.03 s |
-| KV Cache 容量 (BF16) | 443,934 tokens | 230,600 tokens |
-| Mamba/GDN 状态槽位 | 168 | 86 |
-| 高并发 Decode 吞吐 | ~560 tok/s (bs=12) | **~390 tok/s (bs=16)** |
-| PyTorch vs SGLang 对齐校验 | — | **5/5 argmax + 32/32 token 完全一致** |
+| GPU 权重显存占用 | `28.47 GB` / `39.97 GB` | **`36.64 GB` / `36.80 GB` / `36.80 GB`** |
+| 主机内存占用（PLE N-gram） | `0 GB` | **`20.48 GB`（pinned host RAM）** |
+| KV Cache 容量 (BF16) | `443,934` / `230,600` tok | `1,157,184` / `1,151,936` / `640,512` tok |
+| 高并发推理吞吐 | `~560` / **`~390 tok/s`** | **`1,073` / `1,117` / `636 tok/s`**（BCB-Hard） |
 
 ---
 
 ## 目录结构
 
 ```text
-looped-Qwen3.8-27B/
-├── loopus/                        # 训练与评测核心包
-│   ├── fp8_linear.py              # 在线 FP8 块级反量化与 LoRA 包装层
-│   ├── loopus_model.py            # LoopUSQwen35 核心（SelectiveGate、SFT、解析 RLVR、Seq-GRPO）
-│   ├── prepare_data.py            # 零模板污染 4k/8k JSONL 数据打包器
-│   ├── train_sft.py               # LoopUS 大微批次 4k->8k 课程 SFT 训练脚本
-│   ├── train_rlvr.py              # 解析 STEM GRPO (RLVR) 训练脚本
-│   └── eval_loopus.py             # PyTorch K=1..4 与 LoopCD 多选基准评测脚本
-├── sglang_loopus/                 # SGLang 原生 LoopUS 推理插件
-│   ├── qwen3_5_loopus.py          # LoopUSRuntime、虚拟层映射、192 个 BF16 LoRA Hook
-│   ├── qwen3_5_loopus.patch       # 针对 sglang/srt/models/qwen3_5.py 的标准 git 补丁
-│   └── verify_sglang_parity.py    # PyTorch vs SGLang 逐 token 精度对齐检验脚本
-└── scripts/                       # 一键启动脚本
-    ├── train_sft.sh               # 一键数据打包 + SFT 训练
-    ├── train_rlvr.sh              # 一键解析 STEM RLVR 训练
-    ├── apply_sglang_patch.sh      # 一键给本地 SGLang 打 LoopUS 补丁
-    ├── prepare_virtual_model.py   # 0 MB 额外磁盘生成 K 轮虚拟模型目录
-    ├── serve_sglang.sh            # 一键启动 SGLang 服务（支持自动从 HF / ModelScope 拉取适配器）
-    └── chat_demo.py               # 零依赖 OpenAI 接口快速测试客户端
+looped-Qwen3.8-Qwen4/
+├── loopus/                                # Qwen3.5 / Qwen3.8-27B-FP8 训练与评测核心包
+│   ├── fp8_linear.py                      # 在线块级 FP8 反量化与 LoRA 包装层
+│   ├── loopus_model.py                    # LoopUSQwen35 核心（SelectiveGate、SFT、解析 RLVR）
+│   ├── prepare_data.py                    # 零模板污染 4k/8k JSONL 数据打包器
+│   ├── train_sft.py                       # 4k->8k 课程 SFT 训练脚本
+│   ├── train_rlvr.py                      # 可选解析 STEM GRPO (RLVR) 训练脚本
+│   └── eval_loopus.py                     # PyTorch K=1..4 与 LoopCD 多选基准评测脚本
+├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8（CPU N-gram + FP8 MoE）核心包
+│   ├── fp8_cpu_ngram.py                   # 20 GB CPU N-gram + FP8 MoE + 向量化 QSA
+│   ├── loopus_model.py                    # LoopUSQwen4（4-stream mHC GroupedRMSNorm 门控）
+│   ├── prepare_data.py                    # Qwen4 原生模板 4k/8k JSONL 数据打包器
+│   ├── train_sft.py                       # 4k->8k LoopUS SFT 训练脚本（单卡 64 GB 峰值）
+│   └── eval_loopus.py                     # PyTorch Base & K=1..4 多选评测脚本
+├── sglang_loopus/                         # SGLang 原生 LoopUS 推理插件
+│   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang 运行时（BF16 LoRA Hook + 门控）
+│   ├── qwen3_5_loopus.patch               # SGLang qwen3_5.py 最小侵入补丁
+│   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang 运行时（BF16 Core LoRA 权重融合）
+│   ├── apply_qwen4_sglang_patch.py        # 幂等 Qwen4-Exp + </think> 特殊 token 保留补丁
+│   └── verify_sglang_parity.py            # PyTorch vs SGLang 逐 token 对齐校验脚本
+└── scripts/                               # 一键训练与推理启动脚本
+    ├── apply_sglang_patch.sh              # 一键给本地 SGLang 安装 Qwen3.8 + Qwen4 插件
+    ├── prepare_virtual_model.py           # 0 MB 虚拟 K 轮目录生成器（Qwen3.8）
+    ├── prepare_qwen4_virtual_model.py     # 0 MB 虚拟 K 轮 + CPU N-gram 目录生成器（Qwen4）
+    ├── train_sft.sh                       # 一键启动 Qwen3.8-27B SFT 训练
+    ├── train_rlvr.sh                      # 一键启动 Qwen3.8-27B STEM RLVR 训练
+    ├── train_qwen4_sft.sh                 # 一键启动 Qwen4-35B-A3B（CPU N-gram）SFT 训练
+    ├── serve_sglang.sh                    # 一键启动 Qwen3.8-27B SGLang K 轮服务
+    ├── serve_sglang_qwen4.sh              # 一键启动 Qwen4-35B-A3B SGLang K 轮服务
+    └── chat_demo.py                       # OpenAI 兼容接口对话测试脚本
 ```
 
 ---
 
-## 快速上手（一键推理与一键训练）
+## 快速开始
 
-### 1. 一键启动 SGLang 原生 `K=3` 推理服务
+### 1. 安装依赖并打 SGLang 补丁
 
-先给本地 SGLang 安装一次 LoopUS 插件：
 ```bash
+git clone https://github.com/yhfgyyf/looped-Qwen3.8-Qwen4.git
+cd looped-Qwen3.8-Qwen4
+pip install -r requirements.txt
+
+# 一键为本地 SGLang 同时安装 Qwen3.8-27B 与 Qwen4-35B-A3B 的原生 LoopUS 插件
 SGLANG_DIR=/path/to/sglang bash scripts/apply_sglang_patch.sh
 ```
 
-**方式 A：从 ModelScope 自动拉取权重并启动（国内推荐）**
+### 2. 一键启动 SGLang 推理服务（支持自动下载官方权重）
+
+#### 方案 A：启动 `Qwen4-35B-A3B-FP8`（`K=3`，CPU 内存常驻 N-gram）
+
 ```bash
+# 从 ModelScope 自动下载（如需 HuggingFace 可省略 ADAPTER_HUB=modelscope）
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+ADAPTER_REPO=yhfgyyf/loop-Qwen4-35B-A3B-FP8 ADAPTER_HUB=modelscope \
+LOOP_K=3 PORT=30029 \
+bash scripts/serve_sglang_qwen4.sh
+```
+
+#### 方案 B：启动 `Qwen3.8-27B-FP8`（`K=3`）
+
+```bash
+# 从 ModelScope 自动下载（如需 HuggingFace 可省略 ADAPTER_HUB=modelscope）
 MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
 ADAPTER_REPO=yhfgyyf/loop-Qwen3.8-27B-FP8 ADAPTER_HUB=modelscope \
 LOOP_K=3 PORT=30028 \
 bash scripts/serve_sglang.sh
 ```
 
-**方式 B：从 HuggingFace 自动拉取权重并启动**
-```bash
-MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
-ADAPTER_REPO=yhfgyyf/loop-Qwen3.8-27B-FP8 \
-LOOP_K=3 PORT=30028 \
-bash scripts/serve_sglang.sh
-```
+#### 对话接口测试
 
-**方式 C：指定本地权重路径启动**
 ```bash
-MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
-CKPT_PATH=./outputs/loopus_sft/loopus_adapter.pt \
-LOOP_K=3 PORT=30028 \
-bash scripts/serve_sglang.sh
-```
-
-服务就绪后，一键对话验证：
-```bash
-python3 scripts/chat_demo.py --url http://127.0.0.1:30028 --thinking \
+python3 scripts/chat_demo.py --url http://127.0.0.1:30029 --thinking \
   --prompt "证明模 4 余 3 的素数有无穷多个。"
 ```
 
----
+### 3. 单卡 96 GB 一键训练
 
-### 2. 一键训练（`4k → 8k` 课程）
+#### 训练 `Qwen4-35B-A3B-FP8`（CPU N-gram，峰值显存 ~64 GB，~745 tok/s）
 
-安装训练依赖：
 ```bash
-pip install -r requirements.txt
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+INPUT_JSONL="/path/to/your_sft_data.jsonl" \
+bash scripts/train_qwen4_sft.sh
 ```
 
-准备标准 OpenAI 格式 JSONL 数据（`{"messages": [...]}`，支持 `<think>...</think>`、`reasoning_content` 与多轮 `tool_calls`），直接运行：
+#### 训练 `Qwen3.8-27B-FP8`（峰值显存 ~70 GB，~580 tok/s）
+
 ```bash
 MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
-INPUT_JSONL="/path/to/train_coding.jsonl /path/to/train_math.jsonl" \
-OUTPUT_DIR=./outputs/loopus_sft \
+INPUT_JSONL="/path/to/your_sft_data.jsonl" \
 bash scripts/train_sft.sh
-```
-
-> **显存适配提示**：默认面向 96 GB 单卡配置 `BS_4K=4 ACCUM_4K=2`（~69.7 GB）与 `BS_8K=2 ACCUM_8K=2`（~68.7 GB）。若在 48–80 GB 显存显卡上运行，覆盖环境变量即可：`BS_4K=2 ACCUM_4K=4 BS_8K=1 ACCUM_8K=4`。
-
-*(可选)* **解析 STEM RLVR 训练**：
-```bash
-MODEL_DIR=/path/to/Qwen3.8-27B-FP8 \
-INIT_CKPT=./outputs/loopus_sft/loopus_adapter.pt \
-RLVR_JSONL=/path/to/mc_stem_train.jsonl \
-REPLAY_4K_PT=./work/packed_data/train_4k.pt \
-bash scripts/train_rlvr.sh
 ```
 
 ---
 
 ## 开源协议
 
-本项目基于 [Apache-2.0](LICENSE) 协议开源。
+Apache-2.0，详见 [LICENSE](LICENSE)。

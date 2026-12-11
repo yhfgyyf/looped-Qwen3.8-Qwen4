@@ -9,6 +9,8 @@
 [![HF Qwen4](https://img.shields.io/badge/HuggingFace-loop--Qwen4--35B--A3B--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
 [![MS Qwen3.8](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
 [![MS Qwen4](https://img.shields.io/badge/ModelScope-loop--Qwen4--35B--A3B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
+[![HF Dataset v3](https://img.shields.io/badge/HF_Dataset-LatentCoT--v3-blue.svg)](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)
+[![MS Dataset v3](https://img.shields.io/badge/ModelScope_Dataset-LatentCoT--v3-purple.svg)](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)
 [![SGLang](https://img.shields.io/badge/SGLang-Native_FP8_LoopUS-orange.svg)](sglang_loopus/)
 
 `looped-Qwen3.8-Qwen4` 支持在 **单张 96 GB GPU** 上将预训练 FP8 模型后训练改造为 **循环深度潜空间推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、每轮独立 KV/GDN 状态槽、Radix 前缀缓存与 CUDA Graph 满速推理：
@@ -16,12 +18,36 @@
 - **`Qwen3.8-27B-FP8`**（64 层稠密混合架构，每组 3×GatedDeltaNet + 1×Full Attention）：核心循环段 `L24..39`（`42.98M` 可训练参数，适配器 ~164 MB），SGLang `K=3` 吞吐 **~390 tok/s**。
 - **`Qwen4-35B-A3B-FP8`**（40 层 MoE 256 选 8 + 4-stream mHC + QSA/GatedDeltaNet + L1 PLE N-gram）：将 **20.48 GB PLE N-gram 表 100% 常驻主机 CPU 内存（GPU 显存占 0 MB）**，单卡 96 GB 训练峰值仅 `64.3 GB`（`~745 tok/s`），SGLang 推理权重仅 `36.80 GB` 且 BF16 Core LoRA 加载期零开销融合，`K=1` 吞吐 **~1,100 tok/s**、`K=3` 吞吐 **~625 tok/s**。
 
-### 预训练适配器权重下载
+### 预训练适配器权重与训练数据集下载
 
-| 基座模型 | 架构与循环段 | 适配器体积 | HuggingFace | ModelScope（魔搭） |
+| 资源名称 | 说明 | 体积 | HuggingFace | ModelScope（魔搭） |
 |---|---|---:|---|---|
-| `Qwen3.8-27B-FP8` | 64L 稠密混合（核心 `L24..39`） | 164 MB | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8) | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8) |
-| `Qwen4-35B-A3B-FP8` | 40L MoE + mHC + CPU N-gram（核心 `L12..27`） | 126 MB | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8) |
+| `loop-Qwen3.8-27B-FP8` | 64L 稠密混合适配器（核心 `L24..39`） | 164 MB | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8) | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8) |
+| `loop-Qwen4-35B-A3B-FP8` | 40L MoE + mHC + CPU N-gram 适配器（核心 `L12..27`） | 126 MB | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8) |
+| **`loop-Qwen4-35B-A3B-LatentCoT-v3`** | **1,608 条 100% 实测精简思维链样本 + 1,005 组跨长度自蒸馏对** | 13.1 MB | [yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) | [yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) |
+
+---
+
+## LoopUS-v3 重磅更新：零遗忘解耦架构与高密度潜空间思维链数据集
+
+为彻底消除 v1/v2 中离策略 SFT 带来的底座掉点，并让循环深度真正承担起显式思维链的压缩工作（实现 **更少思考 Token + 更高准确率**），LoopUS-v3 为 `Qwen4-35B-A3B-FP8` 引入三大联动升级：
+
+1. **零遗忘解耦循环架构（`share_lora_k1=False`）**：
+   - 第 1 轮 `K=1` 完全运行在 **100% 原版冻结基座权重** 上（`max|K1 - Base| = 0.000000`，零灾难性遗忘，训练峰值显存再降 ~10 GB）。
+   - Loop-Only BF16 Core LoRA（`r=32, alpha=64`, `15.34M`）+ MoE Router LoRA（`r=16, alpha=16`, `0.59M`）+ 唤醒式门控（`in_gate=-0.5`, `out_gate=-1.0`）**仅在 `k >= 2` 激活**。
+   - SGLang 原生运行时（`sglang_loopus/qwen4_exp_loopus.py`）仅为虚拟循环层拷贝一份 16 层核心 BF16 权重（**仅增 `1.144 GB` 显存**），32 GB FP8 路由专家指针零拷贝共享，PyTorch Top-1 100% 对齐且全量捕获 CUDA Graph。
+2. **100% 实测可执行高密度数据集（`loop-Qwen4-35B-A3B-LatentCoT-v3`）**：
+   - 结合原版 `Qwen4-35B-A3B-FP8` **自适应 Best-of-N（`N=4..8`）最短实测正确轨迹**（`1,564` 条，平均压缩比 `0.762x`）与难题 **密度感知投影 MCMC（`arXiv:2610.02140`）**（`44` 条零回声难题，Base NLL 从 `1.0924` 降至 `0.2645`）。
+   - **100.0% 真实执行验证**（`0` 条 `ast_ok`、`0` 题基准泄漏、`0` 循环、`0` 提示回声，全库 Base NLL 低至 **`0.1859`**），内含 **`1,005` 组跨长度潜空间思维链自蒸馏对**（`compact_think` 均值 `868` tok vs `long_think` 均值 `2,607` tok，中位压缩比 `0.339x`）。
+   - 已公开托管于 [ModelScope（中文 Dataset Card）](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) 与 [HuggingFace（English Dataset Card）](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)。
+3. **Stage 2A 解耦冷启动 + 跨长度自蒸馏实测结果**：
+   - 仅使用本 `1,608` 条数据集训练约 1 epoch（`loopus_qwen4/train_v3_latent.py`，`step140`），在 SGLang 原生推理下于 60 题分层难集（`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME）实测：
+
+| 思考预算 | `Base_K1`（平均思考 tok） | `V3 Stage2A K=2`（`Δ` / 平均思考 tok） | **`V3 Stage2A K=3`**（`Δ` / 平均思考 tok / 共享压缩比） |
+|---|---|---|---|
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14/60 (23.3%)` (`-3`, `1,542`) | **`21/60 (35.0%)`** (**`+6.7% / +4 题`**, `1,631`, 0 循环) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | **`26/60 (43.3%)`** (**`+6.7% / +4 题`**, `4,823`) | **`29/60 (48.3%)`** (**`+11.7% / +7 题`**, **`4,497 [-11.9%]`**, **`0.753x`**, 0 循环) |
+| `32,768`（自然） | `30/60 (50.0%)` (`11,713`) | **`31/60 (51.7%)`** (**`+1.7% / +1 题`**, **`10,970 [-6.3%]`**) | `29/60 (48.3%)` (`-1`, `11,311 [-3.4%]`；LCB `11/20 vs 9/20`，省 `18.3%` 思考 tok) |
 
 ---
 
@@ -126,15 +152,17 @@ looped-Qwen3.8-Qwen4/
 │   └── eval_loopus.py                     # PyTorch K=1..4 与 LoopCD 多选基准评测脚本
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8（CPU N-gram + FP8 MoE）核心包
 │   ├── fp8_cpu_ngram.py                   # 20 GB CPU N-gram + FP8 MoE + 向量化 QSA
-│   ├── loopus_model.py                    # LoopUSQwen4（4-stream mHC GroupedRMSNorm 门控）
-│   ├── prepare_data.py                    # Qwen4 原生模板 4k/8k JSONL 数据打包器
-│   ├── train_sft.py                       # 4k->8k LoopUS SFT 训练脚本（单卡 64 GB 峰值）
+│   ├── loopus_model.py                    # LoopUSQwen4（支持 v1 共享与 v3 零遗忘解耦 + Router LoRA + 跨长度自蒸馏）
+│   ├── prepare_data.py                    # Qwen4 原生模板 4k/8k JSONL 数据打包器（v1）
+│   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope 数据加载与 4k/8k/16k + 自蒸馏对打包器
+│   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT 训练脚本（单卡 64 GB 峰值）
+│   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A 解耦潜空间 SFT + 跨长度自蒸馏训练脚本
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 多选评测脚本
 ├── sglang_loopus/                         # SGLang 原生 LoopUS 推理插件
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang 运行时（BF16 LoRA Hook + 门控）
 │   ├── qwen3_5_loopus.patch               # SGLang qwen3_5.py 最小侵入补丁
-│   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang 运行时（BF16 Core LoRA 权重融合）
-│   ├── apply_qwen4_sglang_patch.py        # 幂等 Qwen4-Exp + </think> 特殊 token 保留补丁
+│   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang 运行时（支持 v1 共享融合与 v3 1.14 GB 解耦虚拟循环层）
+│   ├── apply_qwen4_sglang_patch.py        # 幂等 Qwen4-Exp（v1+v3）+ </think> 特殊 token 保留补丁
 │   └── verify_sglang_parity.py            # PyTorch vs SGLang 逐 token 对齐校验脚本
 └── scripts/                               # 一键训练与推理启动脚本
     ├── apply_sglang_patch.sh              # 一键给本地 SGLang 安装 Qwen3.8 + Qwen4 插件
@@ -142,7 +170,8 @@ looped-Qwen3.8-Qwen4/
     ├── prepare_qwen4_virtual_model.py     # 0 MB 虚拟 K 轮 + CPU N-gram 目录生成器（Qwen4）
     ├── train_sft.sh                       # 一键启动 Qwen3.8-27B SFT 训练
     ├── train_rlvr.sh                      # 一键启动 Qwen3.8-27B STEM RLVR 训练
-    ├── train_qwen4_sft.sh                 # 一键启动 Qwen4-35B-A3B（CPU N-gram）SFT 训练
+    ├── train_qwen4_sft.sh                 # 一键启动 Qwen4-35B-A3B v1 SFT 训练
+    ├── train_qwen4_v3.sh                  # 一键启动 Qwen4-35B-A3B LoopUS-v3 Stage 2A 训练（自动拉取数据集）
     ├── serve_sglang.sh                    # 一键启动 Qwen3.8-27B SGLang K 轮服务
     ├── serve_sglang_qwen4.sh              # 一键启动 Qwen4-35B-A3B SGLang K 轮服务
     └── chat_demo.py                       # OpenAI 兼容接口对话测试脚本
@@ -194,7 +223,16 @@ python3 scripts/chat_demo.py --url http://127.0.0.1:30029 --thinking \
 
 ### 3. 单卡 96 GB 一键训练
 
-#### 训练 `Qwen4-35B-A3B-FP8`（CPU N-gram，峰值显存 ~64 GB，~745 tok/s）
+#### 训练 `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2A（零遗忘解耦 `share_lora_k1=False` + 跨长度自蒸馏，峰值显存 ~77.6 GB）
+
+```bash
+# 从 ModelScope 自动下载并打包 yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3（如需 HuggingFace 可省略 DATASET_HUB）
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+DATASET_HUB=modelscope \
+bash scripts/train_qwen4_v3.sh
+```
+
+#### 训练 `Qwen4-35B-A3B-FP8` LoopUS v1（共享核心 LoRA，峰值显存 ~64 GB，~745 tok/s）
 
 ```bash
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \

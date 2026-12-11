@@ -32,11 +32,16 @@ class Qwen4LoopUSConfig:
     max_loops: int = 4
     gate_bottleneck: int = 512
     gate_init_bias: float = -2.0
+    in_gate_init_bias: Optional[float] = None   # overrides gate_init_bias if set (v3 default: -0.5)
+    out_gate_init_bias: Optional[float] = None  # overrides gate_init_bias if set (v3 default: -1.0)
     lora_r: int = 16
     lora_alpha: float = 32.0
     ce_chunk_size: int = 1024
     train_max_loops: int = 3
     share_lora_k1: bool = True
+    enable_router_lora: bool = False
+    router_lora_r: int = 16
+    router_lora_alpha: float = 16.0
 
 
 class GroupedRMSNorm(nn.Module):
@@ -109,6 +114,48 @@ class ToggleableBF16LoRALinear(nn.Module):
         return out
 
 
+class ToggleableRouterLoRA(nn.Module):
+    """Wraps a frozen Qwen4ExpTextTopKRouter with a toggleable FP32-master rank-r router LoRA.
+
+    When lora_enabled=False (k=1 in v3), runs bit-for-bit identical to the untouched base router.
+    When lora_enabled=True (k>=2 in v3), adds `(B @ A) * scale` to router logits prior to softmax/topk,
+    which is mathematically identical to merging `(B @ A) * scale` into SGLang's `mlp.gate.weight`.
+    """
+
+    def __init__(self, base_router: nn.Module, r: int = 16, alpha: float = 16.0):
+        super().__init__()
+        self.base = base_router
+        self.base.weight.requires_grad_(False)
+        self.num_experts = int(base_router.num_experts)
+        self.hidden_dim = int(base_router.hidden_dim)
+        self.top_k = int(base_router.top_k)
+        self.norm_topk_prob = bool(base_router.norm_topk_prob)
+        self.lora_r = r
+        self.lora_scale = alpha / r
+        self.lora_enabled = False
+
+        dev = base_router.weight.device
+        self.lora_A = nn.Parameter(torch.empty((r, self.hidden_dim), dtype=torch.float32, device=dev))
+        self.lora_B = nn.Parameter(torch.zeros((self.num_experts, r), dtype=torch.float32, device=dev))
+        nn.init.kaiming_uniform_(self.lora_A, a=5**0.5)
+
+    def forward(self, hidden_states: torch.Tensor):
+        if not self.lora_enabled:
+            return self.base(hidden_states)
+        x = hidden_states.reshape(-1, self.hidden_dim)
+        dt = x.dtype
+        # Compute W_eff = W_base + (B @ A) * scale in router weight dtype for exact SGLang merge parity
+        delta_w = (self.lora_B @ self.lora_A) * self.lora_scale
+        eff_w = self.base.weight + delta_w.to(self.base.weight.dtype)
+        router_logits = F.linear(x, eff_w)
+        router_probs = F.softmax(router_logits, dtype=torch.float32, dim=-1)
+        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)
+        if self.norm_topk_prob:
+            router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True)
+        router_scores = router_top_value.to(router_logits.dtype)
+        return router_logits, router_scores, router_indices
+
+
 def _chunked_ce_block(h_chunk: torch.Tensor, lm_head_weight: torch.Tensor, labels_chunk: torch.Tensor) -> torch.Tensor:
     logits = F.linear(h_chunk, lm_head_weight).float()
     return F.cross_entropy(logits, labels_chunk, ignore_index=-100, reduction="sum")
@@ -164,6 +211,109 @@ def chunked_causal_lm_loss(
         else:
             total = total + _chunked_ce_block(hc, lm_head_weight, lc)
     return total / n_valid
+
+
+def _chunked_weighted_ce_and_rel_margin(
+    h_chunk: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels_chunk: torch.Tensor,
+    weights_chunk: Optional[torch.Tensor],
+    prev_loss_chunk: Optional[torch.Tensor],
+    hard_mask_chunk: Optional[torch.Tensor],
+    rel_margin_rho: float,
+    margin_coef: float,
+) -> torch.Tensor:
+    logits = F.linear(h_chunk, lm_head_weight).float()
+    per_tok = F.cross_entropy(logits, labels_chunk, reduction="none")
+    if weights_chunk is not None:
+        w = weights_chunk
+        loss = (per_tok * w).sum()
+    else:
+        w = None
+        loss = per_tok.sum()
+    if prev_loss_chunk is not None and margin_coef > 0.0:
+        # Relative progress margin ONLY on genuinely hard tokens (prevents shrinking out_gate on easy 0.01-NLL tokens!)
+        m_pen = F.relu(per_tok - (1.0 - rel_margin_rho) * prev_loss_chunk)
+        if hard_mask_chunk is not None:
+            m_pen = m_pen * hard_mask_chunk
+        if w is not None:
+            loss = loss + margin_coef * (m_pen * w).sum()
+        else:
+            loss = loss + margin_coef * m_pen.sum()
+    return loss
+
+
+def _chunked_kl_distill_block(
+    h_student_chunk: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    teacher_h_chunk: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    with torch.no_grad():
+        t_logits = F.linear(teacher_h_chunk, lm_head_weight).float() / temperature
+        t_logp = F.log_softmax(t_logits, dim=-1)
+        t_p = t_logp.exp()
+    s_logits = F.linear(h_student_chunk, lm_head_weight).float() / temperature
+    s_logp = F.log_softmax(s_logits, dim=-1)
+    # Forward KL: sum_v p_teacher(v) * (log p_teacher(v) - log p_student(v)) * T^2
+    return (t_p * (t_logp - s_logp)).sum(dim=-1).sum() * (temperature * temperature)
+
+
+def chunked_token_losses_v3(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor,
+    weights: Optional[torch.Tensor] = None,
+    prev_per_tok_loss: Optional[torch.Tensor] = None,
+    hard_mask: Optional[torch.Tensor] = None,
+    rel_margin_rho: float = 0.08,
+    margin_coef: float = 0.25,
+    chunk_size: int = 1024,
+    use_checkpoint: bool = True,
+    return_per_tok: bool = False,
+):
+    shift_h = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
+    shift_labels = labels[:, 1:].reshape(-1)
+    valid_mask = shift_labels != -100
+    n_valid = int(valid_mask.sum().item())
+    if n_valid == 0:
+        zero = hidden_states.sum() * 0.0
+        return (zero, hidden_states.new_zeros((0,), dtype=torch.float32)) if return_per_tok else zero
+
+    valid_h = shift_h[valid_mask]
+    valid_labels = shift_labels[valid_mask]
+    total_loss = valid_h.new_zeros((), dtype=torch.float32)
+    per_tok_list = [] if return_per_tok else None
+
+    for start in range(0, n_valid, chunk_size):
+        end = min(start + chunk_size, n_valid)
+        hc = valid_h[start:end]
+        lc = valid_labels[start:end]
+        wc = weights[start:end] if weights is not None else None
+        pc = prev_per_tok_loss[start:end] if prev_per_tok_loss is not None else None
+        hm = hard_mask[start:end] if hard_mask is not None else None
+
+        if return_per_tok:
+            with torch.no_grad():
+                logits_ng = F.linear(hc.detach(), lm_head_weight).float()
+                per_tok_list.append(F.cross_entropy(logits_ng, lc, reduction="none"))
+
+        if use_checkpoint and hc.requires_grad:
+            loss_c = checkpoint(
+                _chunked_weighted_ce_and_rel_margin,
+                hc, lm_head_weight, lc, wc, pc, hm, rel_margin_rho, margin_coef,
+                use_reentrant=False,
+            )
+        else:
+            loss_c = _chunked_weighted_ce_and_rel_margin(
+                hc, lm_head_weight, lc, wc, pc, hm, rel_margin_rho, margin_coef
+            )
+        total_loss = total_loss + loss_c
+
+    avg_loss = total_loss / n_valid
+    if return_per_tok:
+        return avg_loss, torch.cat(per_tok_list, dim=0)
+    return avg_loss
 
 
 def chunked_token_losses_and_objective(
@@ -222,7 +372,7 @@ def chunked_token_losses_and_objective(
 
 
 class LoopUSQwen4(nn.Module):
-    """LoopUS SFT post-training wrapper for Qwen4-35B-A3B-FP8."""
+    """LoopUS V2.5-SFT post-training wrapper for Qwen4-35B-A3B-FP8."""
 
     def __init__(self, base_model, cfg: Qwen4LoopUSConfig):
         super().__init__()
@@ -236,20 +386,22 @@ class LoopUSQwen4(nn.Module):
         assert 0 < cfg.loop_start <= cfg.loop_end < self.num_layers
 
         device = next(base_model.parameters()).device
+        in_bias = cfg.in_gate_init_bias if cfg.in_gate_init_bias is not None else cfg.gate_init_bias
+        out_bias = cfg.out_gate_init_bias if cfg.out_gate_init_bias is not None else cfg.gate_init_bias
         self.in_gate = SelectiveGate(
             self.hc_hidden_size, group_size=self.hidden_size,
-            bottleneck=cfg.gate_bottleneck, init_bias=cfg.gate_init_bias,
+            bottleneck=cfg.gate_bottleneck, init_bias=in_bias,
         ).to(device)
         self.out_gate = SelectiveGate(
             self.hc_hidden_size, group_size=self.hidden_size,
-            bottleneck=cfg.gate_bottleneck, init_bias=cfg.gate_init_bias,
+            bottleneck=cfg.gate_bottleneck, init_bias=out_bias,
         ).to(device)
         self.step_embed = nn.Embedding(cfg.max_loops, self.hc_hidden_size, dtype=torch.float32, device=device)
         nn.init.zeros_(self.step_embed.weight)
 
-        # Attach toggleable LoRA to Core layers (L12..27) BF16 linear projections
-        self._core_lora_modules: list[ToggleableBF16LoRALinear] = []
-        self._layer_lora_modules: dict[int, list[ToggleableBF16LoRALinear]] = {}
+        # Attach toggleable LoRA to Core layers (L12..27) BF16 linear projections (+ optional router LoRA)
+        self._core_lora_modules: list[nn.Module] = []
+        self._layer_lora_modules: dict[int, list[nn.Module]] = {}
         self._attach_core_lora()
 
     def _attach_core_lora(self):
@@ -270,6 +422,15 @@ class LoopUSQwen4(nn.Module):
                     setattr(parent, attr, wrapped)
                     l_mods.append(wrapped)
                     self._core_lora_modules.append(wrapped)
+
+            if self.cfg.enable_router_lora:
+                wrapped_router = ToggleableRouterLoRA(
+                    layer.mlp.gate, r=self.cfg.router_lora_r, alpha=self.cfg.router_lora_alpha
+                )
+                layer.mlp.gate = wrapped_router
+                l_mods.append(wrapped_router)
+                self._core_lora_modules.append(wrapped_router)
+
             self._layer_lora_modules[i] = l_mods
 
     def _set_layer_lora_enabled(self, layer_idx: int, enabled: bool):
@@ -357,7 +518,7 @@ class LoopUSQwen4(nn.Module):
             return checkpoint(self.base.model.hyper_connection_mixer, h, use_reentrant=False)
         return self.base.model.hyper_connection_mixer(h)
 
-    def forward_train_sft(
+    def forward_train_v2_sft(
         self,
         input_ids: torch.Tensor,
         labels: torch.Tensor,
@@ -468,6 +629,255 @@ class LoopUSQwen4(nn.Module):
             "g_out_mean": g_out_m,
         }
 
+    def forward_train_v3_latent_sft(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        num_loops: int = 3,
+        hard_frac: float = 0.30,
+        hard_boost: float = 2.5,
+        hard_nll_thresh: float = 0.25,
+        easy_nll_thresh: float = 0.15,
+        rel_margin_rho: float = 0.08,
+        margin_coef: float = 0.25,
+        kl_coef: float = 0.12,
+        kl_sample_tokens: int = 512,
+        k2_weight: float = 0.28,
+    ) -> dict:
+        """LoopUS-v3 Zero-Forgetting Decoupled Training: K=1 === untouched Base (no_grad), Loop-Only LoRA/Router for k>=2.
+
+        Key upgrades over v2:
+          1. Pass k=1 runs with lora_enabled=False and NO step_embed[0] -> 100% identical to Base K1 (zero forgetting!).
+             Also saves ~30% VRAM and ~35% compute since k=1 needs no activation graph.
+          2. Relative progress margin `ReLU(l_k - (1-rho)*l_{k-1})` applied ONLY on genuinely hard tokens (NLL_base > 0.25),
+             preventing constant margin from shrinking out_gate on already-easy tokens.
+          3. Easy-token Base KL anchor applied directly on K=num_loops (prevents loop passes from drifting on syntax/APIs).
+        """
+        assert not self.cfg.share_lora_k1, "forward_train_v3_latent_sft requires share_lora_k1=False"
+        assert 2 <= num_loops <= self.cfg.max_loops
+
+        # 1. Frozen Encoder + Frozen Base Pass k=1 (exact Base K1 reference, no_grad!)
+        with torch.no_grad():
+            h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
+            for i in range(self.cfg.loop_start):
+                h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, ple_ids, use_ckpt=False, lora_enabled=False)
+            h0 = h
+            h1 = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+            dec1 = self._run_decoder(h1, pos_emb, attn_mask, conv_mask, use_ckpt=False)
+
+            shift_labels = labels[:, 1:].reshape(-1)
+            valid_idx = torch.nonzero(shift_labels != -100, as_tuple=False).squeeze(-1)
+            n_valid = valid_idx.numel()
+
+            _, per_tok_base = chunked_token_losses_v3(
+                dec1, self.base.lm_head.weight, labels,
+                chunk_size=self.cfg.ce_chunk_size, use_checkpoint=False, return_per_tok=True,
+            )
+
+            # Easy-token Base KL anchor positions (NLL_base < easy_nll_thresh, fallback to all valid)
+            easy_rel = torch.nonzero(per_tok_base < easy_nll_thresh, as_tuple=False).squeeze(-1)
+            if easy_rel.numel() < 32:
+                easy_rel = torch.arange(n_valid, device=input_ids.device)
+            if easy_rel.numel() > kl_sample_tokens:
+                perm = torch.randperm(easy_rel.numel(), device=input_ids.device)[:kl_sample_tokens]
+                kl_pos = valid_idx[easy_rel[perm]]
+            else:
+                kl_pos = valid_idx[easy_rel]
+            ref_h_kl = dec1[:, :-1, :].reshape(-1, self.hidden_size)[kl_pos]
+            ref_logits_kl = F.linear(ref_h_kl, self.base.lm_head.weight).float()
+            ref_logp_kl = F.log_softmax(ref_logits_kl, dim=-1)
+            ref_p_kl = ref_logp_kl.exp()
+            del dec1, ref_h_kl, ref_logits_kl
+
+            if per_tok_base.numel() > 0:
+                q_thresh = torch.quantile(per_tok_base, 1.0 - hard_frac)
+                hard_mask = (per_tok_base > hard_nll_thresh).float()
+                focus_mask = ((per_tok_base >= q_thresh) | (per_tok_base > hard_nll_thresh)).float()
+                w_hard = 1.0 + hard_boost * focus_mask
+                w_hard = w_hard / w_hard.mean().clamp_min(1e-6)
+            else:
+                hard_mask = None
+                w_hard = None
+
+        h0_det = h0.detach()
+        h_prev = h1.detach()
+        prev_tok_loss = per_tok_base.detach()
+        step_losses = {1: float(per_tok_base.mean().item()) if per_tok_base.numel() > 0 else 0.0}
+        loop_loss_terms = []
+        gate_stats = {}
+        drift_stats = {}
+        kl_loss = h0_det.new_zeros((), dtype=torch.float32)
+
+        # 2. Loop-Specialized Passes k=2..num_loops (Loop-Only LoRA + Router LoRA ON)
+        for k in range(2, num_loops + 1):
+            g_in = self.in_gate(h0_det, h_prev)
+            step_e = self.step_embed.weight[k - 1].to(h0_det.dtype).view(1, 1, -1)
+            h_in = h0_det + g_in * (h_prev - h0_det) + step_e
+            u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=True, lora_enabled=True)
+            g_out = self.out_gate(h_prev, u_k)
+            h_k = h_prev + g_out * (u_k - h_prev)
+            dec_k = self._run_decoder(h_k, pos_emb, attn_mask, conv_mask, use_ckpt=True)
+
+            loss_k, per_tok_k = chunked_token_losses_v3(
+                dec_k, self.base.lm_head.weight, labels,
+                weights=w_hard,
+                prev_per_tok_loss=prev_tok_loss,
+                hard_mask=hard_mask,
+                rel_margin_rho=rel_margin_rho,
+                margin_coef=margin_coef,
+                chunk_size=self.cfg.ce_chunk_size,
+                use_checkpoint=True,
+                return_per_tok=True,
+            )
+
+            if k == num_loops and kl_pos.numel() > 0 and kl_coef > 0.0:
+                k_h_kl = dec_k[:, :-1, :].reshape(-1, self.hidden_size)[kl_pos]
+                k_logp_kl = F.log_softmax(F.linear(k_h_kl, self.base.lm_head.weight).float(), dim=-1)
+                kl_loss = (ref_p_kl * (ref_logp_kl - k_logp_kl)).sum(dim=-1).mean()
+                del k_h_kl, k_logp_kl
+
+            del dec_k
+            with torch.no_grad():
+                step_losses[k] = float(per_tok_k.mean().item()) if per_tok_k.numel() > 0 else 0.0
+                gate_stats[f"g_in_k{k}"] = float(g_in.detach().mean().item())
+                gate_stats[f"g_out_k{k}"] = float(g_out.detach().mean().item())
+                denom = h_prev.detach().float().norm(dim=-1).mean().clamp_min(1e-6)
+                drift_stats[f"drift_k{k}"] = float((h_k.detach() - h_prev.detach()).float().norm(dim=-1).mean().item() / denom.item())
+
+            loop_loss_terms.append((k, loss_k))
+            prev_tok_loss = per_tok_k.detach()
+            h_prev = h_k
+
+        if len(loop_loss_terms) == 1:
+            loop_obj = loop_loss_terms[0][1]
+        else:
+            inter = sum(l for _, l in loop_loss_terms[:-1]) / (len(loop_loss_terms) - 1)
+            loop_obj = (1.0 - k2_weight) * loop_loss_terms[-1][1] + k2_weight * inter
+
+        total_loss = loop_obj + kl_coef * kl_loss
+        return {
+            "loss": total_loss,
+            "kl_loss": float(kl_loss.detach().item()),
+            "step_losses": step_losses,
+            "g_in_mean": gate_stats.get(f"g_in_k{num_loops}", 0.0),
+            "g_out_mean": gate_stats.get(f"g_out_k{num_loops}", 0.0),
+            "gate_stats": gate_stats,
+            "drift_stats": drift_stats,
+        }
+
+    def forward_train_v3_distill_pair(
+        self,
+        long_ids: torch.Tensor,
+        long_ans_start: int,
+        compact_ids: torch.Tensor,
+        compact_labels: torch.Tensor,
+        compact_ans_start: int,
+        ans_len: int,
+        num_loops: int = 3,
+        distill_coef: float = 0.35,
+        distill_temp: float = 1.5,
+        kl_coef: float = 0.08,
+        kl_sample_tokens: int = 256,
+    ) -> dict:
+        """Cross-Length Latent-CoT Self-Distillation on a single paired sample (B=1).
+
+        Teacher (frozen Base K1, no_grad): sees `prompt + think_long + ans_compact`
+        Student (LoopUS-v3 K=3):           sees `prompt + think_compact + ans_compact`
+        Matches exact token-aligned answer distributions D_KL(p_Base(ans|think_long) || p_K3(ans|think_compact)),
+        teaching K=2,3's recurrent depth to supply the reasoning confidence of the omitted verbose thinking steps!
+        """
+        assert not self.cfg.share_lora_k1
+        assert long_ids.shape[0] == 1 and compact_ids.shape[0] == 1 and ans_len > 0
+
+        # 1. Teacher pass on LONG thinking + ans_compact (frozen Base K1, no_grad)
+        with torch.no_grad():
+            hl, pos_l, am_l, cm_l, ple_l = self._prepare_inputs(long_ids)
+            for i in range(self.cfg.loop_start):
+                hl = self._run_layer(i, hl, pos_l, am_l, cm_l, ple_l, use_ckpt=False, lora_enabled=False)
+            hl1 = self._run_core(hl, pos_l, am_l, cm_l, use_ckpt=False, lora_enabled=False)
+            dec_long = self._run_decoder(hl1, pos_l, am_l, cm_l, use_ckpt=False)
+            # Predict token at position `long_ans_start + j` from hidden state `long_ans_start - 1 + j`
+            teacher_ans_h = dec_long[0, long_ans_start - 1 : long_ans_start - 1 + ans_len, :].detach().clone()
+            del hl, hl1, dec_long, pos_l, am_l, cm_l, ple_l
+
+            # Frozen Base pass on COMPACT sequence (for h0, h1, and easy-token KL anchor)
+            hc, pos_c, am_c, cm_c, ple_c = self._prepare_inputs(compact_ids)
+            for i in range(self.cfg.loop_start):
+                hc = self._run_layer(i, hc, pos_c, am_c, cm_c, ple_c, use_ckpt=False, lora_enabled=False)
+            h0 = hc
+            h1 = self._run_core(h0, pos_c, am_c, cm_c, use_ckpt=False, lora_enabled=False)
+            dec1 = self._run_decoder(h1, pos_c, am_c, cm_c, use_ckpt=False)
+            shift_labels = compact_labels[:, 1:].reshape(-1)
+            valid_idx = torch.nonzero(shift_labels != -100, as_tuple=False).squeeze(-1)
+            n_valid = valid_idx.numel()
+            if n_valid > kl_sample_tokens:
+                perm = torch.randperm(n_valid, device=compact_ids.device)[:kl_sample_tokens]
+                kl_pos = valid_idx[perm]
+            else:
+                kl_pos = valid_idx
+            ref_h_kl = dec1[:, :-1, :].reshape(-1, self.hidden_size)[kl_pos]
+            ref_logp_kl = F.log_softmax(F.linear(ref_h_kl, self.base.lm_head.weight).float(), dim=-1)
+            ref_p_kl = ref_logp_kl.exp()
+            k1_ce = chunked_causal_lm_loss(dec1, self.base.lm_head.weight, compact_labels, use_checkpoint=False).item()
+            del dec1, ref_h_kl
+
+        # 2. Student Loop passes k=2..num_loops on COMPACT sequence
+        h0_det = h0.detach()
+        h_prev = h1.detach()
+        ce_k2 = ce_k3 = h0_det.new_zeros((), dtype=torch.float32)
+        distill_loss = h0_det.new_zeros((), dtype=torch.float32)
+        kl_loss = h0_det.new_zeros((), dtype=torch.float32)
+        g_in_m = g_out_m = 0.0
+
+        for k in range(2, num_loops + 1):
+            g_in = self.in_gate(h0_det, h_prev)
+            step_e = self.step_embed.weight[k - 1].to(h0_det.dtype).view(1, 1, -1)
+            h_in = h0_det + g_in * (h_prev - h0_det) + step_e
+            u_k = self._run_core(h_in, pos_c, am_c, cm_c, use_ckpt=True, lora_enabled=True)
+            g_out = self.out_gate(h_prev, u_k)
+            h_k = h_prev + g_out * (u_k - h_prev)
+            dec_k = self._run_decoder(h_k, pos_c, am_c, cm_c, use_ckpt=True)
+
+            ce_k = chunked_causal_lm_loss(
+                dec_k, self.base.lm_head.weight, compact_labels,
+                chunk_size=self.cfg.ce_chunk_size, use_checkpoint=True,
+            )
+            if k < num_loops:
+                ce_k2 = ce_k
+            else:
+                ce_k3 = ce_k
+                # Token-aligned cross-length answer distillation (chunked for low VRAM!)
+                student_ans_h = dec_k[0, compact_ans_start - 1 : compact_ans_start - 1 + ans_len, :]
+                d_sum = h0_det.new_zeros((), dtype=torch.float32)
+                c_sz = min(self.cfg.ce_chunk_size, 512)
+                for s in range(0, ans_len, c_sz):
+                    e = min(s + c_sz, ans_len)
+                    d_sum = d_sum + checkpoint(
+                        _chunked_kl_distill_block,
+                        student_ans_h[s:e], self.base.lm_head.weight, teacher_ans_h[s:e], distill_temp,
+                        use_reentrant=False,
+                    )
+                distill_loss = d_sum / ans_len
+                if kl_pos.numel() > 0 and kl_coef > 0.0:
+                    k_h_kl = dec_k[:, :-1, :].reshape(-1, self.hidden_size)[kl_pos]
+                    k_logp_kl = F.log_softmax(F.linear(k_h_kl, self.base.lm_head.weight).float(), dim=-1)
+                    kl_loss = (ref_p_kl * (ref_logp_kl - k_logp_kl)).sum(dim=-1).mean()
+                    del k_h_kl, k_logp_kl
+                g_in_m = float(g_in.detach().mean().item())
+                g_out_m = float(g_out.detach().mean().item())
+            del dec_k
+            h_prev = h_k
+
+        total_loss = 0.72 * ce_k3 + 0.28 * ce_k2 + distill_coef * distill_loss + kl_coef * kl_loss
+        return {
+            "loss": total_loss,
+            "distill_loss": float(distill_loss.detach().item()),
+            "kl_loss": float(kl_loss.detach().item()),
+            "step_losses": {1: float(k1_ce), 2: float(ce_k2.detach().item()), 3: float(ce_k3.detach().item())},
+            "g_in_mean": g_in_m,
+            "g_out_mean": g_out_m,
+        }
+
     @torch.no_grad()
     def forward_eval_all_k(self, input_ids: torch.Tensor, max_k: int = 4, include_base_ref: bool = True) -> dict[int, torch.Tensor]:
         """Return final-token logits dict {0: Base_K1, 1: K1, ..., max_k: K_max} for MC evaluation."""
@@ -482,8 +892,11 @@ class LoopUSQwen4(nn.Module):
             dec_ref = self._run_decoder(h_ref, pos_emb, attn_mask, conv_mask, use_ckpt=False)
             out[0] = F.linear(dec_ref[:, -1, :], self.base.lm_head.weight).float()
 
-        step_e0 = self.step_embed.weight[0].to(h0.dtype).view(1, 1, -1) if self.cfg.share_lora_k1 else 0.0
-        h_prev = self._run_core(h0 + step_e0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=self.cfg.share_lora_k1)
+        if self.cfg.share_lora_k1:
+            step_e0 = self.step_embed.weight[0].to(h0.dtype).view(1, 1, -1)
+            h_prev = self._run_core(h0 + step_e0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=True)
+        else:
+            h_prev = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
         dec1 = self._run_decoder(h_prev, pos_emb, attn_mask, conv_mask, use_ckpt=False)
         out[1] = F.linear(dec1[:, -1, :], self.base.lm_head.weight).float()
 

@@ -9,6 +9,8 @@
 [![HF Qwen4](https://img.shields.io/badge/HuggingFace-loop--Qwen4--35B--A3B--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
 [![MS Qwen3.8](https://img.shields.io/badge/ModelScope-loop--Qwen3.8--27B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8)
 [![MS Qwen4](https://img.shields.io/badge/ModelScope-loop--Qwen4--35B--A3B--FP8-purple.svg)](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8)
+[![HF Dataset v3](https://img.shields.io/badge/HF_Dataset-LatentCoT--v3-blue.svg)](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)
+[![MS Dataset v3](https://img.shields.io/badge/ModelScope_Dataset-LatentCoT--v3-purple.svg)](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)
 [![SGLang](https://img.shields.io/badge/SGLang-Native_FP8_LoopUS-orange.svg)](sglang_loopus/)
 
 `looped-Qwen3.8-Qwen4` converts frozen pretrained FP8 Qwen models into **Recurrent-Depth Latent Reasoning Models (LoopUS)** on a **single 96 GB GPU**, and serves them natively in **SGLang** with FP8 kernels, per-pass KV/GatedDeltaNet state slots, Radix Prefix Caching, and CUDA Graphs:
@@ -16,12 +18,36 @@
 - **`Qwen3.8-27B-FP8`** (64-layer dense hybrid: 3× GatedDeltaNet + 1× Full Attention per group): recurrent core `L24..39` (`42.98M` trainable params, ~164 MB adapter), SGLang `K=3` **~390 tok/s**.
 - **`Qwen4-35B-A3B-FP8`** (40-layer MoE 256-choose-8 + 4-stream mHC + Qwen Sparse Attention / GatedDeltaNet + Layer-1 PLE N-gram): keeps the **20.48 GB PLE N-gram table 100% in host CPU RAM (0 MB GPU VRAM)** during both training (`64.3 GB` peak VRAM, `~745 tok/s`) and SGLang serving (`36.80 GB` GPU weights, BF16 Core LoRA merged with zero runtime overhead, `K=1` **~1,100 tok/s**, `K=3` **~625 tok/s**).
 
-### Pretrained LoopUS Adapter Weights
+### Pretrained LoopUS Adapter Weights & Training Dataset
 
-| Base Model | Architecture | Adapter Size | HuggingFace | ModelScope |
+| Artifact | Details | Size | HuggingFace | ModelScope |
 |---|---|---:|---|---|
-| `Qwen3.8-27B-FP8` | 64L Dense Hybrid (Core `L24..39`) | 164 MB | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8) | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8) |
-| `Qwen4-35B-A3B-FP8` | 40L MoE + mHC + CPU N-gram (Core `L12..27`) | 126 MB | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8) |
+| `loop-Qwen3.8-27B-FP8` | 64L Dense Hybrid Adapter (Core `L24..39`) | 164 MB | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen3.8-27B-FP8) | [yhfgyyf/loop-Qwen3.8-27B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen3.8-27B-FP8) |
+| `loop-Qwen4-35B-A3B-FP8` | 40L MoE + mHC + CPU N-gram Adapter (Core `L12..27`) | 126 MB | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) | [yhfgyyf/loop-Qwen4-35B-A3B-FP8](https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8) |
+| **`loop-Qwen4-35B-A3B-LatentCoT-v3`** | **1,608 execution-verified Compact-CoT samples + 1,005 Cross-Length Distill pairs** | 13.1 MB | [yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) | [yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) |
+
+---
+
+## LoopUS-v3 Update: Zero-Forgetting Decoupled Architecture & Latent-CoT Dataset
+
+To eliminate the off-policy SFT tax observed in v1/v2 and explicitly fold verbose reasoning steps into recurrent depth (**fewer thinking tokens + higher accuracy**), LoopUS-v3 introduces three coupled upgrades for `Qwen4-35B-A3B-FP8`:
+
+1. **Decoupled Zero-Forgetting Architecture (`share_lora_k1=False`)**:
+   - Pass `K=1` executes on **100% untouched frozen Base weights** (`max|K1 - Base| = 0.000000`, zero catastrophic forgetting, ~10 GB lower training peak VRAM).
+   - Loop-Only BF16 Core LoRA (`r=32, alpha=64`, `15.34M`) + MoE Router LoRA (`r=16, alpha=16`, `0.59M`) + awakened Selective Gates (`in_gate=-0.5`, `out_gate=-1.0`) activate **exclusively for `k >= 2`**.
+   - Native SGLang runtime (`sglang_loopus/qwen4_exp_loopus.py`) clones only the 16 core layers' BF16 weights once for virtual loop layers (**`+1.144 GB` VRAM**), sharing 32 GB FP8 routed experts by pointer with 100% Top-1 parity and full CUDA Graph capture.
+2. **100% Execution-Verified High-Density Dataset (`loop-Qwen4-35B-A3B-LatentCoT-v3`)**:
+   - Built via **Adaptive Best-of-N (`N=4..8`) shortest verified CoT** (`1,564` rows, mean `0.762x` compression) + **Density-Aware Projection MCMC (`arXiv:2610.02140`)** on hard tasks (`44` zero-echo rows, cutting Base NLL `1.0924 → 0.2645`).
+   - **100.0% real execution verified** (`0` `ast_ok`, `0` held-out leakage across all 6 benchmarks, `0` loops, `0` meta-echoes, mean Base NLL **`0.1859`**), containing **`1,005` Cross-Length Latent-CoT Self-Distillation pairs** (`compact_think` avg `868` tok vs `long_think` avg `2,607` tok, median `0.339x`).
+   - Hosted publicly on [HuggingFace (English Card)](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) and [ModelScope (Chinese Card)](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3).
+3. **Stage 2A Stratified Latent SFT + Cross-Length Self-Distillation Results**:
+   - Trained purely on the `1,608`-sample v3 dataset (`loopus_qwen4/train_v3_latent.py`, `step140`, ~1 epoch) and evaluated in SGLang on a 60-item stratified hard probe (`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME):
+
+| Thinking Budget | `Base_K1` (`avg_think`) | `V3 Stage2A K=2` (`Δ`, `avg_think`) | **`V3 Stage2A K=3`** (`Δ`, `avg_think`, shared compression) |
+|---|---|---|---|
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14/60 (23.3%)` (`-3`, `1,542`) | **`21/60 (35.0%)`** (**`+6.7% / +4`**, `1,631`, 0 loops) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | **`26/60 (43.3%)`** (**`+6.7% / +4`**, `4,823`) | **`29/60 (48.3%)`** (**`+11.7% / +7`**, **`4,497 [-11.9%]`**, **`0.753x`**, 0 loops) |
+| `32,768` (Natural) | `30/60 (50.0%)` (`11,713`) | **`31/60 (51.7%)`** (**`+1.7% / +1`**, **`10,970 [-6.3%]`**) | `29/60 (48.3%)` (`-1`, `11,311 [-3.4%]`; LCB `11/20 vs 9/20`, `-18.3%` think tok) |
 
 ---
 
@@ -126,15 +152,17 @@ looped-Qwen3.8-Qwen4/
 │   └── eval_loopus.py                     # PyTorch K=1..4 & LoopCD evaluator
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8 (CPU N-gram + FP8 MoE) package
 │   ├── fp8_cpu_ngram.py                   # CPU-resident 20 GB FP8 N-gram + FP8 MoE + fast QSA
-│   ├── loopus_model.py                    # LoopUSQwen4 (4-stream mHC GroupedRMSNorm SelectiveGate)
-│   ├── prepare_data.py                    # Qwen4 native template 4k/8k JSONL packer
-│   ├── train_sft.py                       # 4k->8k LoopUS SFT trainer (64 GB peak VRAM)
+│   ├── loopus_model.py                    # LoopUSQwen4 (v1 shared & v3 decoupled + Router LoRA + Cross-Length Distill)
+│   ├── prepare_data.py                    # Qwen4 native template 4k/8k JSONL packer (v1)
+│   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope dataset loader & 4k/8k/16k + distill-pair packer
+│   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT trainer (64 GB peak VRAM)
+│   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A decoupled latent SFT + cross-length self-distill trainer
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 evaluator
 ├── sglang_loopus/                         # Native SGLang LoopUS inference plugins
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang runtime (BF16 LoRA hooks + gates)
 │   ├── qwen3_5_loopus.patch               # Minimal surgical patch for sglang qwen3_5.py
-│   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang runtime (BF16 Core LoRA weight merge)
-│   ├── apply_qwen4_sglang_patch.py        # Idempotent Qwen4-Exp + </think> parser patcher
+│   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang runtime (v1 shared merge & v3 decoupled 1.14 GB virtual loop)
+│   ├── apply_qwen4_sglang_patch.py        # Idempotent Qwen4-Exp (v1+v3) + </think> parser patcher
 │   └── verify_sglang_parity.py            # PyTorch vs SGLang parity verification tool
 └── scripts/                               # One-click training & serving scripts
     ├── apply_sglang_patch.sh              # One-click SGLang installer (Qwen3.8 + Qwen4)
@@ -142,7 +170,8 @@ looped-Qwen3.8-Qwen4/
     ├── prepare_qwen4_virtual_model.py     # 0-MB virtual K-loop + CPU N-gram dir (Qwen4)
     ├── train_sft.sh                       # One-click Qwen3.8-27B SFT training
     ├── train_rlvr.sh                      # One-click Qwen3.8-27B STEM RLVR training
-    ├── train_qwen4_sft.sh                 # One-click Qwen4-35B-A3B (CPU N-gram) SFT training
+    ├── train_qwen4_sft.sh                 # One-click Qwen4-35B-A3B v1 SFT training
+    ├── train_qwen4_v3.sh                  # One-click Qwen4-35B-A3B LoopUS-v3 Stage 2A training (auto-downloads dataset)
     ├── serve_sglang.sh                    # One-click SGLang K-loop server (Qwen3.8-27B)
     ├── serve_sglang_qwen4.sh              # One-click SGLang K-loop server (Qwen4-35B-A3B)
     └── chat_demo.py                       # OpenAI-compatible test client
@@ -194,7 +223,15 @@ python3 scripts/chat_demo.py --url http://127.0.0.1:30029 --thinking \
 
 ### 3. One-Click Training on a Single 96 GB GPU
 
-#### Train `Qwen4-35B-A3B-FP8` (CPU N-gram, ~64 GB Peak VRAM, ~745 tok/s)
+#### Train `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2A (Decoupled `share_lora_k1=False` + Cross-Length Self-Distillation, ~77.6 GB Peak VRAM)
+
+```bash
+# Auto-downloads & packs yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3 (add DATASET_HUB=modelscope for ModelScope)
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+bash scripts/train_qwen4_v3.sh
+```
+
+#### Train `Qwen4-35B-A3B-FP8` LoopUS v1 (Shared Core LoRA, ~64 GB Peak VRAM, ~745 tok/s)
 
 ```bash
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \

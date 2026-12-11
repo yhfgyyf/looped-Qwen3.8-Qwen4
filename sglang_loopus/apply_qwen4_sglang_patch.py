@@ -1,9 +1,13 @@
-"""Idempotent installer for SGLang native Qwen4-Exp LoopUS runtime and </think> parser fix.
+"""Idempotent installer for SGLang native Qwen4-Exp LoopUS runtime (v1 shared & v3 decoupled) and </think> parser fix.
 
 Installs:
   1. `python/sglang/srt/models/qwen4_exp_loopus.py`
   2. Minimal surgical hooks in `python/sglang/srt/models/qwen4_exp.py`
-     (activates ONLY when `SGLANG_QWEN4_LOOPUS_CKPT` is set; zero overhead otherwise).
+     (activates ONLY when `SGLANG_QWEN4_LOOPUS_CKPT` is set; zero overhead otherwise):
+       - v1/v2 (`share_lora_k1=True`): merges Core LoRA directly into real core layers L12..27.
+       - v3 (`share_lora_k1=False`): keeps real layers L12..27 100% untouched Base (`K=1 === Base`)
+         and installs a `1.144 GB` BF16 LoRA-merged clone (+ optional MoE Router LoRA) on virtual
+         loop layers inside `materialize_loop_layers()` while sharing FP8 routed experts by pointer.
   3. Special-token preservation in `python/sglang/srt/entrypoints/openai/serving_chat.py`
      so `--reasoning-parser qwen3` keeps `</think>` when the tokenizer marks it special (Qwen4).
 """
@@ -15,19 +19,22 @@ import sys
 
 def patch_qwen4_exp(path: str) -> None:
     src = open(path, "r", encoding="utf-8").read()
-    if "install_qwen4_loopus_from_env" in src:
-        print("  -> qwen4_exp.py already patched (install_qwen4_loopus_from_env detected). Skipping.")
+    already_base = "install_qwen4_loopus_from_env" in src
+    already_v3 = "install_decoupled_loop_weights" in src
+    if already_base and already_v3:
+        print("  -> qwen4_exp.py already has v3 decoupled LoopUS patch. Skipping.")
         return
 
-    # 1. Attribute + loader method on Qwen4ExpModel
-    anchor_init = (
-        "        self.hyper_connection_mixer = (\n"
-        "            GatedResidual(hc_config, use_combine=False)\n"
-        "            if self.pp_group.is_last_rank\n"
-        "            else PPMissingLayer()\n"
-        "        )\n"
-    )
-    add_init = anchor_init + '''        self._qwen4_loopus = None
+    if not already_base:
+        # 1. Attribute + loader method on Qwen4ExpModel
+        anchor_init = (
+            "        self.hyper_connection_mixer = (\n"
+            "            GatedResidual(hc_config, use_combine=False)\n"
+            "            if self.pp_group.is_last_rank\n"
+            "            else PPMissingLayer()\n"
+            "        )\n"
+        )
+        add_init = anchor_init + '''        self._qwen4_loopus = None
 
     def install_qwen4_loopus_from_env(self) -> None:
         from sglang.srt.models.qwen4_exp_loopus import (
@@ -45,41 +52,54 @@ def patch_qwen4_exp(path: str) -> None:
             hc_count=self.hc_count,
             device=device,
         )
-        rt.merge_core_lora_into_bf16_layers(self.layers)
+        if rt.share_lora_k1:
+            rt.merge_core_lora_into_bf16_layers(self.layers)
         self._qwen4_loopus = rt
 '''
-    assert anchor_init in src, "Anchor 1 (hyper_connection_mixer) not found in qwen4_exp.py"
-    src = src.replace(anchor_init, add_init, 1)
+        assert anchor_init in src, "Anchor 1 (hyper_connection_mixer) not found in qwen4_exp.py"
+        src = src.replace(anchor_init, add_init, 1)
 
-    # 2. Step-0 embedding injection in _forward_plain_real_layers (for K=1 ablation / serving)
-    anchor_plain = (
-        "        normalized_input = None\n"
-        "        for i in range(self.start_layer, real_end):\n"
-        "            layer = self.layers[i]\n"
-    )
-    add_plain = (
-        "        normalized_input = None\n"
-        "        loopus = self._qwen4_loopus\n"
-        "        for i in range(self.start_layer, real_end):\n"
-        "            layer = self.layers[i]\n"
-        "            if loopus is not None and i == loopus.loop_start:\n"
-        "                h_cur = hidden_states\n"
-        "                if h_cur.shape[-1] != self.hc_count * self.hidden_size:\n"
-        "                    h_cur = layer._widen_streams(h_cur)\n"
-        "                h_in = h_cur + loopus.step_embed.weight[0].to(h_cur.dtype)\n"
-        "                hidden_states = residual_batch.set_written(h_in, forward_batch)\n"
-        "                normalized_input = None\n"
-    )
-    assert anchor_plain in src, "Anchor 2 (_forward_plain_real_layers) not found in qwen4_exp.py"
-    src = src.replace(anchor_plain, add_plain, 1)
+        # 2. Decoupled virtual loop weights inside materialize_loop_layers()
+        anchor_mat = '        logger.info("Qwen4-Exp loop: materialized virtual layers")\n'
+        add_mat = anchor_mat + '''        if self._qwen4_loopus is not None and not self._qwen4_loopus.share_lora_k1:
+            self._qwen4_loopus.install_decoupled_loop_weights(
+                self.layers,
+                self.config.loop_real_num_hidden_layers,
+                self.config.loop_virtual_layer_sources,
+            )
+'''
+        assert anchor_mat in src, "Anchor 2 (materialize_loop_layers) not found in qwen4_exp.py"
+        src = src.replace(anchor_mat, add_mat, 1)
 
-    # 3. SelectiveGate recurrent passes in _forward_loop_schedule (for K>=2 serving)
-    anchor_loop = (
-        "            assert isinstance(hidden_states, torch.Tensor)\n"
-        "            # Layer 0 widens [T, H] -> [T, 4*H] on its first pass; ensure x matches.\n"
-        "            first_layer = self.layers[unit.passes[0][0]]\n"
-    )
-    add_loop = anchor_loop + '''            if self._qwen4_loopus is not None:
+        # 3. Step-0 embedding injection in _forward_plain_real_layers (only when share_lora_k1=True)
+        anchor_plain = (
+            "        normalized_input = None\n"
+            "        for i in range(self.start_layer, real_end):\n"
+            "            layer = self.layers[i]\n"
+        )
+        add_plain = (
+            "        normalized_input = None\n"
+            "        loopus = self._qwen4_loopus\n"
+            "        for i in range(self.start_layer, real_end):\n"
+            "            layer = self.layers[i]\n"
+            "            if loopus is not None and loopus.share_lora_k1 and i == loopus.loop_start:\n"
+            "                h_cur = hidden_states\n"
+            "                if h_cur.shape[-1] != self.hc_count * self.hidden_size:\n"
+            "                    h_cur = layer._widen_streams(h_cur)\n"
+            "                h_in = h_cur + loopus.step_embed.weight[0].to(h_cur.dtype)\n"
+            "                hidden_states = residual_batch.set_written(h_in, forward_batch)\n"
+            "                normalized_input = None\n"
+        )
+        assert anchor_plain in src, "Anchor 3 (_forward_plain_real_layers) not found in qwen4_exp.py"
+        src = src.replace(anchor_plain, add_plain, 1)
+
+        # 4. SelectiveGate recurrent passes in _forward_loop_schedule (for K>=2 serving)
+        anchor_loop = (
+            "            assert isinstance(hidden_states, torch.Tensor)\n"
+            "            # Layer 0 widens [T, H] -> [T, 4*H] on its first pass; ensure x matches.\n"
+            "            first_layer = self.layers[unit.passes[0][0]]\n"
+        )
+        add_loop = anchor_loop + '''            if self._qwen4_loopus is not None:
                 rt = self._qwen4_loopus
                 h0 = (
                     first_layer._widen_streams(hidden_states)
@@ -89,7 +109,11 @@ def patch_qwen4_exp(path: str) -> None:
                 h_prev = None
                 for p, ids in enumerate(unit.passes):
                     if p == 0:
-                        h_in = h0 + rt.step_embed.weight[0].to(h0.dtype)
+                        h_in = (
+                            h0 + rt.step_embed.weight[0].to(h0.dtype)
+                            if rt.share_lora_k1
+                            else h0
+                        )
                     else:
                         g_in = rt.in_gate(h0, h_prev)
                         h_in = (
@@ -118,21 +142,54 @@ def patch_qwen4_exp(path: str) -> None:
                 normalized_input = None
                 continue
 '''
-    assert anchor_loop in src, "Anchor 3 (_forward_loop_schedule) not found in qwen4_exp.py"
-    src = src.replace(anchor_loop, add_loop, 1)
+        assert anchor_loop in src, "Anchor 4 (_forward_loop_schedule) not found in qwen4_exp.py"
+        src = src.replace(anchor_loop, add_loop, 1)
 
-    # 4. Call install_qwen4_loopus_from_env() right before finalize_fused_in_proj()
-    anchor_load = (
-        "        for module in self.modules():\n"
-        "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
-        "                module.finalize_fused_in_proj()\n"
-    )
-    add_load = "        self.model.install_qwen4_loopus_from_env()\n\n" + anchor_load
-    assert anchor_load in src, "Anchor 4 (finalize_fused_in_proj) not found in qwen4_exp.py"
-    src = src.replace(anchor_load, add_load, 1)
+        # 5. Call install_qwen4_loopus_from_env() right before finalize_fused_in_proj()
+        anchor_load = (
+            "        for module in self.modules():\n"
+            "            if isinstance(module, Qwen3_5GatedDeltaNet):\n"
+            "                module.finalize_fused_in_proj()\n"
+        )
+        add_load = "        self.model.install_qwen4_loopus_from_env()\n\n" + anchor_load
+        assert anchor_load in src, "Anchor 5 (finalize_fused_in_proj) not found in qwen4_exp.py"
+        src = src.replace(anchor_load, add_load, 1)
+    else:
+        # Upgrade existing v1 LoopUS patch in-place to v3 decoupled support
+        src = src.replace(
+            "        rt.merge_core_lora_into_bf16_layers(self.layers)\n",
+            "        if rt.share_lora_k1:\n            rt.merge_core_lora_into_bf16_layers(self.layers)\n",
+            1,
+        )
+        src = src.replace(
+            '        logger.info("Qwen4-Exp loop: materialized virtual layers")\n',
+            '        logger.info("Qwen4-Exp loop: materialized virtual layers")\n'
+            "        if self._qwen4_loopus is not None and not self._qwen4_loopus.share_lora_k1:\n"
+            "            self._qwen4_loopus.install_decoupled_loop_weights(\n"
+            "                self.layers,\n"
+            "                self.config.loop_real_num_hidden_layers,\n"
+            "                self.config.loop_virtual_layer_sources,\n"
+            "            )\n",
+            1,
+        )
+        src = src.replace(
+            "            if loopus is not None and i == loopus.loop_start:\n",
+            "            if loopus is not None and loopus.share_lora_k1 and i == loopus.loop_start:\n",
+            1,
+        )
+        src = src.replace(
+            "                    if p == 0:\n                        h_in = h0 + rt.step_embed.weight[0].to(h0.dtype)\n",
+            "                    if p == 0:\n"
+            "                        h_in = (\n"
+            "                            h0 + rt.step_embed.weight[0].to(h0.dtype)\n"
+            "                            if rt.share_lora_k1\n"
+            "                            else h0\n"
+            "                        )\n",
+            1,
+        )
 
     open(path, "w", encoding="utf-8").write(src)
-    print("  -> Patched qwen4_exp.py cleanly!")
+    print("  -> Patched qwen4_exp.py cleanly (v1 shared + v3 decoupled LoopUS supported)!")
 
 
 def patch_serving_chat(path: str) -> None:

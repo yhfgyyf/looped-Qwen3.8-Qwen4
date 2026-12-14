@@ -40,14 +40,16 @@ To eliminate the off-policy SFT tax observed in v1/v2 and explicitly fold verbos
    - Built via **Adaptive Best-of-N (`N=4..8`) shortest verified CoT** (`1,564` rows, mean `0.762x` compression) + **Density-Aware Projection MCMC (`arXiv:2610.02140`)** on hard tasks (`44` zero-echo rows, cutting Base NLL `1.0924 → 0.2645`).
    - **100.0% real execution verified** (`0` `ast_ok`, `0` held-out leakage across all 6 benchmarks, `0` loops, `0` meta-echoes, mean Base NLL **`0.1859`**), containing **`1,005` Cross-Length Latent-CoT Self-Distillation pairs** (`compact_think` avg `868` tok vs `long_think` avg `2,607` tok, median `0.339x`).
    - Hosted publicly on [HuggingFace (English Card)](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) and [ModelScope (Chinese Card)](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3).
-3. **Stage 2A Stratified Latent SFT + Cross-Length Self-Distillation Results**:
-   - Trained purely on the `1,608`-sample v3 dataset (`loopus_qwen4/train_v3_latent.py`, `step140`, ~1 epoch) and evaluated in SGLang on a 60-item stratified hard probe (`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME):
+3. **Stage 2A Stratified Latent SFT + Stage 2B Length-Aware RLTT-GRPO v2 Results**:
+   - **Stage 2A** (`loopus_qwen4/train_v3_latent.py`, `step140`): Trained purely on the `1,608`-sample v3 dataset with decoupled `share_lora_k1=False` + Cross-Length Self-Distillation.
+   - **Stage 2B RLTT-GRPO v2 (100-Prompt Online Pilot)** (`loopus_qwen4/rltt_rollout.py` + `loopus_qwen4/train_v3_rltt_grpo.py`): 2 online iterations × 50 unseen verifiable prompts (`G=8`) using **Balanced Dr.GRPO** (exact `1.000x` Pos/Neg gradient mass balance), **Stage 2A trust-region KL + easy-only Base KL**, hard-token depth-increment guidance, and lightweight Cross-Length Self-Distillation replay.
+   - Evaluated in SGLang on the exact same 60-item stratified hard probe (`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME) + 160-item Zero-Think MC Probe C (`Base 33 → Stage 2A K3 33 → RL100 v2 K3 35/160 [21.88%]`):
 
-| Thinking Budget | `Base_K1` (`avg_think`) | `V3 Stage2A K=2` (`Δ`, `avg_think`) | **`V3 Stage2A K=3`** (`Δ`, `avg_think`, shared compression) |
+| Thinking Budget | `Base_K1` (`avg_think`) | `Stage 2A K=2 / K=3` (`avg_think`) | **`Stage 2B RL100 v2 K=2 / K=3`** (`avg_think`, shared compression) |
 |---|---|---|---|
-| `2,048` | `17/60 (28.3%)` (`1,632`) | `14/60 (23.3%)` (`-3`, `1,542`) | **`21/60 (35.0%)`** (**`+6.7% / +4`**, `1,631`, 0 loops) |
-| **`8,192`** | `22/60 (36.7%)` (`5,106`) | **`26/60 (43.3%)`** (**`+6.7% / +4`**, `4,823`) | **`29/60 (48.3%)`** (**`+11.7% / +7`**, **`4,497 [-11.9%]`**, **`0.753x`**, 0 loops) |
-| `32,768` (Natural) | `30/60 (50.0%)` (`11,713`) | **`31/60 (51.7%)`** (**`+1.7% / +1`**, **`10,970 [-6.3%]`**) | `29/60 (48.3%)` (`-1`, `11,311 [-3.4%]`; LCB `11/20 vs 9/20`, `-18.3%` think tok) |
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | **`20/60 (33.3%)`** / `17/60` (**`1,496`** / **`1,501`**, `K3 shared 0.863x`, 0 loops) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493 [-12.0%]`**, `K2 shared 0.765x`, `LCB 13/20`, 0 loops) |
+| **`32,768` (Natural)** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059 [-5.6%]`**, **`K3 shared 0.838x`**, **`BCB 10/20 [-39.3% tok]`**) |
 
 ---
 
@@ -152,11 +154,13 @@ looped-Qwen3.8-Qwen4/
 │   └── eval_loopus.py                     # PyTorch K=1..4 & LoopCD evaluator
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8 (CPU N-gram + FP8 MoE) package
 │   ├── fp8_cpu_ngram.py                   # CPU-resident 20 GB FP8 N-gram + FP8 MoE + fast QSA
-│   ├── loopus_model.py                    # LoopUSQwen4 (v1 shared & v3 decoupled + Router LoRA + Cross-Length Distill)
+│   ├── loopus_model.py                    # LoopUSQwen4 (v1 shared & v3 decoupled + Router LoRA + Cross-Length Distill + RLTT-GRPO)
 │   ├── prepare_data.py                    # Qwen4 native template 4k/8k JSONL packer (v1)
 │   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope dataset loader & 4k/8k/16k + distill-pair packer
 │   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT trainer (64 GB peak VRAM)
 │   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A decoupled latent SFT + cross-length self-distill trainer
+│   ├── rltt_rollout.py                    # LoopUS-v3 Stage 2B SGLang K=3 G=8 online rollout & parallel sandbox verifier
+│   ├── train_v3_rltt_grpo.py              # LoopUS-v3 Stage 2B balanced Dr.GRPO + Stage 2A ref KL RLTT trainer
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 evaluator
 ├── sglang_loopus/                         # Native SGLang LoopUS inference plugins
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang runtime (BF16 LoRA hooks + gates)
@@ -172,6 +176,7 @@ looped-Qwen3.8-Qwen4/
     ├── train_rlvr.sh                      # One-click Qwen3.8-27B STEM RLVR training
     ├── train_qwen4_sft.sh                 # One-click Qwen4-35B-A3B v1 SFT training
     ├── train_qwen4_v3.sh                  # One-click Qwen4-35B-A3B LoopUS-v3 Stage 2A training (auto-downloads dataset)
+    ├── train_qwen4_v3_rltt.sh             # One-click Qwen4-35B-A3B LoopUS-v3 Stage 2B online RLTT-GRPO training
     ├── serve_sglang.sh                    # One-click SGLang K-loop server (Qwen3.8-27B)
     ├── serve_sglang_qwen4.sh              # One-click SGLang K-loop server (Qwen4-35B-A3B)
     └── chat_demo.py                       # OpenAI-compatible test client
@@ -229,6 +234,16 @@ python3 scripts/chat_demo.py --url http://127.0.0.1:30029 --thinking \
 # Auto-downloads & packs yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3 (add DATASET_HUB=modelscope for ModelScope)
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 bash scripts/train_qwen4_v3.sh
+```
+
+#### Train `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B (Online Length-Aware RLTT-GRPO v2, ~74.9 GB Peak VRAM)
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+S2A_CKPT=./outputs/qwen4_35b_loopus_v3_stage2a/loopus_adapter.pt \
+PROMPTS_JSONL=/path/to/verifiable_prompts.jsonl \
+NUM_ITERS=2 \
+bash scripts/train_qwen4_v3_rltt.sh
 ```
 
 #### Train `Qwen4-35B-A3B-FP8` LoopUS v1 (Shared Core LoRA, ~64 GB Peak VRAM, ~745 tok/s)

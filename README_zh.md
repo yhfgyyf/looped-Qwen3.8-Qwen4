@@ -40,14 +40,16 @@
    - 结合原版 `Qwen4-35B-A3B-FP8` **自适应 Best-of-N（`N=4..8`）最短实测正确轨迹**（`1,564` 条，平均压缩比 `0.762x`）与难题 **密度感知投影 MCMC（`arXiv:2610.02140`）**（`44` 条零回声难题，Base NLL 从 `1.0924` 降至 `0.2645`）。
    - **100.0% 真实执行验证**（`0` 条 `ast_ok`、`0` 题基准泄漏、`0` 循环、`0` 提示回声，全库 Base NLL 低至 **`0.1859`**），内含 **`1,005` 组跨长度潜空间思维链自蒸馏对**（`compact_think` 均值 `868` tok vs `long_think` 均值 `2,607` tok，中位压缩比 `0.339x`）。
    - 已公开托管于 [ModelScope（中文 Dataset Card）](https://modelscope.cn/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3) 与 [HuggingFace（English Dataset Card）](https://huggingface.co/datasets/yhfgyyf/loop-Qwen4-35B-A3B-LatentCoT-v3)。
-3. **Stage 2A 解耦冷启动 + 跨长度自蒸馏实测结果**：
-   - 仅使用本 `1,608` 条数据集训练约 1 epoch（`loopus_qwen4/train_v3_latent.py`，`step140`），在 SGLang 原生推理下于 60 题分层难集（`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME）实测：
+3. **Stage 2A 解耦冷启动 + Stage 2B 长度感知在线 RLTT-GRPO v2 实测结果**：
+   - **Stage 2A**（`loopus_qwen4/train_v3_latent.py`，`step140`）：仅基于本 `1,608` 条 v3 数据集执行解耦 SFT + 跨长度自蒸馏。
+   - **Stage 2B RLTT-GRPO v2（100 题在线试跑）**（`loopus_qwen4/rltt_rollout.py` + `loopus_qwen4/train_v3_rltt_grpo.py`）：2 轮在线迭代 × 50 道未见可验证题（`G=8`），采用 **Dr.GRPO 轨迹级正负 1:1 平衡归一化**、**Stage 2A 信任域 KL + 简单 token 基座 KL 双锚定**、难 token 深度增量引导及轻量跨长度自蒸馏回放。
+   - 在完全相同的 60 题分层难集（`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME）+ 160 题 Zero-Think MC Probe C（`Base 33 → Stage 2A K3 33 → RL100 v2 K3 35/160 [21.88%]`）上实测：
 
-| 思考预算 | `Base_K1`（平均思考 tok） | `V3 Stage2A K=2`（`Δ` / 平均思考 tok） | **`V3 Stage2A K=3`**（`Δ` / 平均思考 tok / 共享压缩比） |
+| 思考预算 | `Base_K1`（平均思考 tok） | `Stage 2A K=2 / K=3`（平均思考 tok） | **`Stage 2B RL100 v2 K=2 / K=3`**（平均思考 tok / 共享压缩比） |
 |---|---|---|---|
-| `2,048` | `17/60 (28.3%)` (`1,632`) | `14/60 (23.3%)` (`-3`, `1,542`) | **`21/60 (35.0%)`** (**`+6.7% / +4 题`**, `1,631`, 0 循环) |
-| **`8,192`** | `22/60 (36.7%)` (`5,106`) | **`26/60 (43.3%)`** (**`+6.7% / +4 题`**, `4,823`) | **`29/60 (48.3%)`** (**`+11.7% / +7 题`**, **`4,497 [-11.9%]`**, **`0.753x`**, 0 循环) |
-| `32,768`（自然） | `30/60 (50.0%)` (`11,713`) | **`31/60 (51.7%)`** (**`+1.7% / +1 题`**, **`10,970 [-6.3%]`**) | `29/60 (48.3%)` (`-1`, `11,311 [-3.4%]`；LCB `11/20 vs 9/20`，省 `18.3%` 思考 tok) |
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | **`20/60 (33.3%)`** / `17/60` (**`1,496`** / **`1,501`**, `K3 共享 0.863x`, 0 循环) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493 [-12.0%]`**, `K2 共享 0.765x`, `LCB 13/20`, 0 循环) |
+| **`32,768`（自然）** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059 [-5.6%]`**, **`K3 共享 0.838x`**, **`BCB 10/20 [-39.3% tok]`**) |
 
 ---
 
@@ -152,11 +154,13 @@ looped-Qwen3.8-Qwen4/
 │   └── eval_loopus.py                     # PyTorch K=1..4 与 LoopCD 多选基准评测脚本
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8（CPU N-gram + FP8 MoE）核心包
 │   ├── fp8_cpu_ngram.py                   # 20 GB CPU N-gram + FP8 MoE + 向量化 QSA
-│   ├── loopus_model.py                    # LoopUSQwen4（支持 v1 共享与 v3 零遗忘解耦 + Router LoRA + 跨长度自蒸馏）
+│   ├── loopus_model.py                    # LoopUSQwen4（支持 v1 共享与 v3 零遗忘解耦 + Router LoRA + 跨长度自蒸馏 + RLTT-GRPO）
 │   ├── prepare_data.py                    # Qwen4 原生模板 4k/8k JSONL 数据打包器（v1）
 │   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope 数据加载与 4k/8k/16k + 自蒸馏对打包器
 │   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT 训练脚本（单卡 64 GB 峰值）
 │   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A 解耦潜空间 SFT + 跨长度自蒸馏训练脚本
+│   ├── rltt_rollout.py                    # LoopUS-v3 Stage 2B SGLang K=3 G=8 在线采样与并行沙盒验真脚本
+│   ├── train_v3_rltt_grpo.py              # LoopUS-v3 Stage 2B 正负平衡 Dr.GRPO + Stage 2A KL 在线 RL 训练脚本
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 多选评测脚本
 ├── sglang_loopus/                         # SGLang 原生 LoopUS 推理插件
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang 运行时（BF16 LoRA Hook + 门控）
@@ -172,6 +176,7 @@ looped-Qwen3.8-Qwen4/
     ├── train_rlvr.sh                      # 一键启动 Qwen3.8-27B STEM RLVR 训练
     ├── train_qwen4_sft.sh                 # 一键启动 Qwen4-35B-A3B v1 SFT 训练
     ├── train_qwen4_v3.sh                  # 一键启动 Qwen4-35B-A3B LoopUS-v3 Stage 2A 训练（自动拉取数据集）
+    ├── train_qwen4_v3_rltt.sh             # 一键启动 Qwen4-35B-A3B LoopUS-v3 Stage 2B 在线 RLTT-GRPO 训练
     ├── serve_sglang.sh                    # 一键启动 Qwen3.8-27B SGLang K 轮服务
     ├── serve_sglang_qwen4.sh              # 一键启动 Qwen4-35B-A3B SGLang K 轮服务
     └── chat_demo.py                       # OpenAI 兼容接口对话测试脚本
@@ -230,6 +235,16 @@ python3 scripts/chat_demo.py --url http://127.0.0.1:30029 --thinking \
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 DATASET_HUB=modelscope \
 bash scripts/train_qwen4_v3.sh
+```
+
+#### 训练 `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B（长度感知在线 RLTT-GRPO v2，峰值显存 ~74.9 GB）
+
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+S2A_CKPT=./outputs/qwen4_35b_loopus_v3_stage2a/loopus_adapter.pt \
+PROMPTS_JSONL=/path/to/verifiable_prompts.jsonl \
+NUM_ITERS=2 \
+bash scripts/train_qwen4_v3_rltt.sh
 ```
 
 #### 训练 `Qwen4-35B-A3B-FP8` LoopUS v1（共享核心 LoRA，峰值显存 ~64 GB，~745 tok/s）

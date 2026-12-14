@@ -259,6 +259,67 @@ def _chunked_kl_distill_block(
     return (t_p * (t_logp - s_logp)).sum(dim=-1).sum() * (temperature * temperature)
 
 
+def _chunked_rltt_pg_block(
+    h_chunk: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    target_chunk: torch.Tensor,
+    old_logp_chunk: torch.Tensor,
+    base_logp_chunk: torch.Tensor,
+    s2a_logp_chunk: Optional[torch.Tensor],
+    k2_logp_chunk: Optional[torch.Tensor],
+    adv: float,
+    clip_low: float,
+    clip_high: float,
+    kl_s2a_coef: float,
+    kl_easy_base_coef: float,
+    easy_nll_thresh: float,
+    depth_inc_coef: float,
+    hard_nll_thresh: float,
+) -> torch.Tensor:
+    """Chunked Dr.GRPO/DAPO clipped surrogate + Stage2A ref KL + easy-only Base KL + hard-token depth-increment."""
+    logits = F.linear(h_chunk, lm_head_weight).float()
+    logp = -F.cross_entropy(logits, target_chunk, reduction="none")  # [C]
+    log_ratio = (logp - old_logp_chunk).clamp(-5.0, 5.0)
+    ratio = log_ratio.exp()
+    surr1 = ratio * adv
+    surr2 = ratio.clamp(1.0 - clip_low, 1.0 + clip_high) * adv
+    pg_loss = -torch.minimum(surr1, surr2)
+    total = pg_loss.sum()
+    if s2a_logp_chunk is not None and kl_s2a_coef > 0.0:
+        # Primary RL trust-region KL against Stage 2A policy (preserves learned loop depth & gates!)
+        log_r_s2a = (s2a_logp_chunk - logp).clamp(-8.0, 8.0)
+        kl_s2a = (log_r_s2a.exp() - log_r_s2a - 1.0).clamp(0.0, 10.0)
+        total = total + kl_s2a_coef * kl_s2a.sum()
+    if kl_easy_base_coef > 0.0:
+        # Syntax/API anchor to Base ONLY on easy tokens (-base_logp < easy_nll_thresh), NEVER pulling hard tokens back to K=1!
+        easy_m = ((-base_logp_chunk) < easy_nll_thresh).float()
+        log_r_base = (base_logp_chunk - logp).clamp(-8.0, 8.0)
+        kl_base = (log_r_base.exp() - log_r_base - 1.0).clamp(0.0, 10.0) * easy_m
+        total = total + kl_easy_base_coef * kl_base.sum()
+    if k2_logp_chunk is not None and depth_inc_coef > 0.0 and adv > 0.0:
+        hard_m = ((-base_logp_chunk) > hard_nll_thresh).float()
+        d_pen = F.relu(k2_logp_chunk - logp + 0.01) * hard_m
+        total = total + depth_inc_coef * adv * d_pen.sum()
+    return total
+
+
+@torch.no_grad()
+def _chunked_target_logp_nograd(
+    h_resp: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Compute exact FP32 per-token log p(targets[t] | h_resp[t]) without materializing full [L, V]."""
+    L = targets.shape[0]
+    out = torch.empty((L,), dtype=torch.float32, device=h_resp.device)
+    for s in range(0, L, chunk_size):
+        e = min(s + chunk_size, L)
+        logits = F.linear(h_resp[s:e], lm_head_weight).float()
+        out[s:e] = -F.cross_entropy(logits, targets[s:e], reduction="none")
+    return out
+
+
 def chunked_token_losses_v3(
     hidden_states: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -877,6 +938,184 @@ class LoopUSQwen4(nn.Module):
             "g_in_mean": g_in_m,
             "g_out_mean": g_out_m,
         }
+
+    @torch.no_grad()
+    def compute_rltt_ref_logps(
+        self,
+        input_ids: torch.Tensor,
+        resp_start: int,
+        num_loops: int = 3,
+    ) -> dict[str, torch.Tensor]:
+        """Pre-compute exact PyTorch FP32 per-response-token log-probs for Base (K=1) and current policy (K=2..num_loops).
+
+        Returns CPU float32 tensors of shape [L_resp] where L_resp = T - resp_start.
+        """
+        assert not self.cfg.share_lora_k1, "RLTT-GRPO requires share_lora_k1=False (K=1 === Base)"
+        assert input_ids.shape[0] == 1 and 1 <= resp_start < input_ids.shape[1]
+        T = input_ids.shape[1]
+        targets = input_ids[0, resp_start:T]
+
+        h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
+        for i in range(self.cfg.loop_start):
+            h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, ple_ids, use_ckpt=False, lora_enabled=False)
+        h0 = h
+
+        # K=1 === untouched Base
+        h_prev = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+        dec1 = self._run_decoder(h_prev, pos_emb, attn_mask, conv_mask, use_ckpt=False)
+        base_logp = _chunked_target_logp_nograd(
+            dec1[0, resp_start - 1 : T - 1, :], self.base.lm_head.weight, targets, self.cfg.ce_chunk_size
+        ).cpu()
+        del dec1
+
+        out = {"base_logp": base_logp}
+        for k in range(2, num_loops + 1):
+            g_in = self.in_gate(h0, h_prev)
+            step_e = self.step_embed.weight[k - 1].to(h0.dtype).view(1, 1, -1)
+            h_in = h0 + g_in * (h_prev - h0) + step_e
+            u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=True)
+            g_out = self.out_gate(h_prev, u_k)
+            h_prev = h_prev + g_out * (u_k - h_prev)
+            dec_k = self._run_decoder(h_prev, pos_emb, attn_mask, conv_mask, use_ckpt=False)
+            out[f"old_logp_k{k}"] = _chunked_target_logp_nograd(
+                dec_k[0, resp_start - 1 : T - 1, :], self.base.lm_head.weight, targets, self.cfg.ce_chunk_size
+            ).cpu()
+            del dec_k
+        return out
+
+    def forward_train_v3_rltt_grpo(
+        self,
+        input_ids: torch.Tensor,
+        resp_start: int,
+        advantage: float,
+        base_logp: torch.Tensor,
+        old_logp_k2: torch.Tensor,
+        old_logp_k3: torch.Tensor,
+        s2a_logp_k2: Optional[torch.Tensor] = None,
+        s2a_logp_k3: Optional[torch.Tensor] = None,
+        num_loops: int = 3,
+        clip_low: float = 0.20,
+        clip_high: float = 0.28,
+        kl_s2a_coef: float = 0.03,
+        kl_easy_base_coef: float = 0.01,
+        easy_nll_thresh: float = 0.15,
+        depth_inc_coef: float = 0.08,
+        hard_nll_thresh: float = 0.25,
+        k2_weight: float = 0.25,
+    ) -> dict:
+        """Stage 2B v2 Length-Aware RLTT-GRPO (Balanced Dr.GRPO + Stage2A ref KL + easy-only Base KL + multi-depth credit).
+
+        Returns `loss_mean` (per-token mean over L_resp so every trajectory in a group carries equal 1/G weight,
+        guaranteeing exact 1.00x Pos/Neg gradient mass balance regardless of truncated failure length!).
+        """
+        assert not self.cfg.share_lora_k1, "forward_train_v3_rltt_grpo requires share_lora_k1=False"
+        assert input_ids.shape[0] == 1 and num_loops == 3
+        T = input_ids.shape[1]
+        L_resp = T - resp_start
+        assert L_resp > 0 and base_logp.shape[0] == L_resp
+        targets = input_ids[0, resp_start:T]
+        dev = input_ids.device
+
+        base_lp = base_logp.to(device=dev, dtype=torch.float32)
+        old_lp_map = {
+            2: old_logp_k2.to(device=dev, dtype=torch.float32),
+            3: old_logp_k3.to(device=dev, dtype=torch.float32),
+        }
+        s2a_lp_map = {
+            2: (s2a_logp_k2 if s2a_logp_k2 is not None else old_logp_k2).to(device=dev, dtype=torch.float32),
+            3: (s2a_logp_k3 if s2a_logp_k3 is not None else old_logp_k3).to(device=dev, dtype=torch.float32),
+        }
+
+        # 1. Frozen Encoder + Untouched Base Pass k=1 (no_grad!)
+        with torch.no_grad():
+            h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
+            for i in range(self.cfg.loop_start):
+                h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, ple_ids, use_ckpt=False, lora_enabled=False)
+            h0 = h
+            h1 = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+
+        h0_det = h0.detach()
+        h_prev = h1.detach()
+        c_sz = self.cfg.ce_chunk_size
+        adv = float(advantage)
+
+        loss_sums = {}
+        k2_logp_det = None
+        stats = {"L_resp": L_resp}
+
+        # 2. Trainable Loop Passes k=2, 3 (Loop-Only Core LoRA + Router LoRA ON)
+        for k in (2, 3):
+            g_in = self.in_gate(h0_det, h_prev)
+            step_e = self.step_embed.weight[k - 1].to(h0_det.dtype).view(1, 1, -1)
+            h_in = h0_det + g_in * (h_prev - h0_det) + step_e
+            u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=True, lora_enabled=True)
+            g_out = self.out_gate(h_prev, u_k)
+            h_k = h_prev + g_out * (u_k - h_prev)
+            dec_k = self._run_decoder(h_k, pos_emb, attn_mask, conv_mask, use_ckpt=True)
+
+            h_resp = dec_k[0, resp_start - 1 : T - 1, :]
+            old_lp = old_lp_map[k]
+            s2a_lp = s2a_lp_map[k]
+            cur_k2_ref = k2_logp_det if k == 3 else None
+            cur_d_coef = depth_inc_coef if k == 3 else 0.0
+
+            # Exact telemetry + k2 detached logp for k3 depth-increment guidance
+            with torch.no_grad():
+                cur_lp = _chunked_target_logp_nograd(h_resp.detach(), self.base.lm_head.weight, targets, c_sz)
+                ratio_k = (cur_lp - old_lp).clamp(-5.0, 5.0).exp()
+                clipped = (
+                    ((adv > 0.0) & (ratio_k > 1.0 + clip_high))
+                    | ((adv < 0.0) & (ratio_k < 1.0 - clip_low))
+                ).float().mean().item()
+                log_rs = (s2a_lp - cur_lp).clamp(-8.0, 8.0)
+                kl_s = (log_rs.exp() - log_rs - 1.0).clamp(0.0, 10.0).mean().item()
+                easy_m = ((-base_lp) < easy_nll_thresh).float()
+                log_rb = (base_lp - cur_lp).clamp(-8.0, 8.0)
+                kl_eb = ((log_rb.exp() - log_rb - 1.0).clamp(0.0, 10.0) * easy_m).sum().item() / max(1.0, easy_m.sum().item())
+                stats[f"mean_logp_k{k}"] = float(cur_lp.mean().item())
+                stats[f"mean_ratio_k{k}"] = float(ratio_k.mean().item())
+                stats[f"clip_frac_k{k}"] = float(clipped)
+                stats[f"kl_s2a_k{k}"] = float(kl_s)
+                stats[f"kl_easy_base_k{k}"] = float(kl_eb)
+                stats[f"g_in_k{k}"] = float(g_in.detach().mean().item())
+                stats[f"g_out_k{k}"] = float(g_out.detach().mean().item())
+                if k == 2:
+                    k2_logp_det = cur_lp
+
+            l_sum = h0_det.new_zeros((), dtype=torch.float32)
+            for s in range(0, L_resp, c_sz):
+                e = min(s + c_sz, L_resp)
+                k2_c = cur_k2_ref[s:e] if cur_k2_ref is not None else None
+                l_sum = l_sum + checkpoint(
+                    _chunked_rltt_pg_block,
+                    h_resp[s:e],
+                    self.base.lm_head.weight,
+                    targets[s:e],
+                    old_lp[s:e],
+                    base_lp[s:e],
+                    s2a_lp[s:e],
+                    k2_c,
+                    adv,
+                    clip_low,
+                    clip_high,
+                    kl_s2a_coef,
+                    kl_easy_base_coef,
+                    easy_nll_thresh,
+                    cur_d_coef,
+                    hard_nll_thresh,
+                    use_reentrant=False,
+                )
+            loss_sums[k] = l_sum
+            del dec_k
+            h_prev = h_k
+
+        total_loss_sum = (1.0 - k2_weight) * loss_sums[3] + k2_weight * loss_sums[2]
+        total_loss_mean = total_loss_sum / float(L_resp)
+        stats["loss_sum"] = total_loss_sum
+        stats["loss_mean_tensor"] = total_loss_mean
+        stats["loss_mean"] = float(total_loss_mean.detach().item())
+        stats["depth_gain_k23"] = stats["mean_logp_k3"] - stats["mean_logp_k2"]
+        return stats
 
     @torch.no_grad()
     def forward_eval_all_k(self, input_ids: torch.Tensor, max_k: int = 4, include_base_ref: bool = True) -> dict[int, torch.Tensor]:

@@ -16,7 +16,7 @@
 `looped-Qwen3.8-Qwen4` converts frozen pretrained FP8 Qwen models into **Recurrent-Depth Latent Reasoning Models (LoopUS)** on a **single 96 GB GPU**, and serves them natively in **SGLang** with FP8 kernels, per-pass KV/GatedDeltaNet state slots, Radix Prefix Caching, and CUDA Graphs:
 
 - **`Qwen3.8-27B-FP8`** (64-layer dense hybrid: 3× GatedDeltaNet + 1× Full Attention per group): recurrent core `L24..39` (`42.98M` trainable params, ~164 MB adapter), SGLang `K=3` **~390 tok/s**.
-- **`Qwen4-35B-A3B-FP8`** (40-layer MoE 256-choose-8 + 4-stream mHC + Qwen Sparse Attention / GatedDeltaNet + Layer-1 PLE N-gram): keeps the **20.48 GB PLE N-gram table 100% in host CPU RAM (0 MB GPU VRAM)** during both training (`64.3 GB` peak VRAM, `~745 tok/s`) and SGLang serving (`36.80 GB` GPU weights, BF16 Core LoRA merged with zero runtime overhead, `K=1` **~1,100 tok/s**, `K=3` **~625 tok/s**).
+- **`Qwen4-35B-A3B-FP8`** (40-layer MoE 256-choose-8 + 4-stream mHC + Qwen Sparse Attention / GatedDeltaNet + Layer-1 PLE N-gram): keeps the **20.48 GB PLE N-gram table 100% in host CPU RAM (0 MB GPU VRAM)** during both training (`64–67 GB` peak VRAM with fused lossless Triton W8A16 Grouped MoE + Tiered Flash/Flex QSA + 1-pass LMHead) and SGLang serving (`36.80 GB` GPU weights, decoupled virtual loop `+1.14 GB`, zero-quant `K=3` + native lossless MTP `NEXTN(3/4)` up to **`1,668 tok/s`** at `G=8×8` / peak **`2,198 tok/s`** / **`200 tok/s`** `bs=1`).
 
 ### Pretrained LoopUS Adapter Weights & Training Dataset
 
@@ -45,11 +45,29 @@ To eliminate the off-policy SFT tax observed in v1/v2 and explicitly fold verbos
    - **Stage 2B RLTT-GRPO v2 (100-Prompt Online Pilot)** (`loopus_qwen4/rltt_rollout.py` + `loopus_qwen4/train_v3_rltt_grpo.py`): 2 online iterations × 50 unseen verifiable prompts (`G=8`) using **Balanced Dr.GRPO** (exact `1.000x` Pos/Neg gradient mass balance), **Stage 2A trust-region KL + easy-only Base KL**, hard-token depth-increment guidance, and lightweight Cross-Length Self-Distillation replay.
    - Evaluated in SGLang on the exact same 60-item stratified hard probe (`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME) + 160-item Zero-Think MC Probe C (`Base 33 → Stage 2A K3 33 → RL100 v2 K3 35/160 [21.88%]`):
 
-| Thinking Budget | `Base_K1` (`avg_think`) | `Stage 2A K=2 / K=3` (`avg_think`) | **`Stage 2B RL100 v2 K=2 / K=3`** (`avg_think`, shared compression) |
-|---|---|---|---|
-| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | **`20/60 (33.3%)`** / `17/60` (**`1,496`** / **`1,501`**, `K3 shared 0.863x`, 0 loops) |
-| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493 [-12.0%]`**, `K2 shared 0.765x`, `LCB 13/20`, 0 loops) |
-| **`32,768` (Natural)** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059 [-5.6%]`**, **`K3 shared 0.838x`**, **`BCB 10/20 [-39.3% tok]`**) |
+| Thinking Budget | `Base_K1` (`avg_think`) | `Stage 2A K=2 / K=3` (`avg_think`) | **`Stage 2B RL100 v2 K=2 / K=3`** (`avg_think`, shared tok) | `Stage 2B RL500 ep=1 K=2 / K=3` (`avg_think`, shared tok) |
+|---|---|---|---|---|
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | `20/60 (33.3%)` / `17/60` (**`1,496`** / `1,501`, `K3 0.863x`, 0 loops) | **`21/60 (35.0%)`** / `18/60` (`1,574` / `1,533`, `K2 0.929x`, 0 loops) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493`**, `K2 0.765x`, `LCB 13/20`) | `27` / **`28/60 (46.7%)`** (`4,623` / `4,608`, **`K3 0.553x [-44.7% tok]`**, `LCB 11/20`) |
+| **`32,768` (Natural)** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059`**, **`K3 0.838x`**, **`BCB 10/20`**) | `26` / `30/60 (50.0%)` (`12,895` / `11,941`, **`LCB 12/20`**, `BA 10/20`*) |
+
+   *\*Scaling diagnostic: in the 500-prompt run (162 steps), `RL500` further boosted competitive coding (`LCB 12/20` at 32k, `11/20` at 8k) and 8k compression (`shared 0.553x`), while Iter 3–5 drifted past the `kl_s2a=0.03` sweet spot (`kl_s2a 0.0008 → 0.0110`, `BeyondAIME 12 → 10/20`, Probe C K3 `35 → 32/160`). For long-horizon RL (`>200` prompts), tighten `kl_s2a_coef`, lower LR, and gate length compression on high-pass groups.*
+
+4. **Lossless P0–P6 Training & SGLang MTP Inference Acceleration (`3.1×–3.7×` End-to-End Speedup)**:
+   - **`loopus_qwen4/fast_kernels.py` (auto-enabled unless `QWEN4_FAST_KERNELS=0`)**:
+     - **P0**: Zero-sync fused Triton W8A16 Block128 Grouped MoE (`21.9×` faster `FP8MoE`, 0 host-device syncs, 0 BF16 expert DRAM materialization, 0-atomic bit-exact determinism).
+     - **P2–P4**: Tiered lossless QSA (`T<=2048` Flash/CuDNN causal SDPA `7.54×` + `T>2048` GPU `BlockMask` SM120-safe `FlexAttention`), `fla` Triton `causal_conv1d` + exact-sigmoid Triton `RMSNormGated` + 1-pass Triton `RMSNorm`, and 1-pass fused chunked `lm_head` RLTT-PG loss (`3.94×`, zero FP32 `[C, 248320]` DRAM alloc).
+     - **P1 & P5**: Merged `RefLogP-cur/S2A` (`<0.5 ms` GPU adapter swap) + pinned CPU RAM `(h0, h1)` cache with async CUDA copy-stream H2D prefetch (skips 28 frozen layers/traj) + QSA-first VRAM-bounded selective checkpointing (`~64–67 GB` peak on 96 GB GPU).
+   - **P6 Zero-Quant Lossless SGLang `K=3` + Native MTP `NEXTN(3/4)`**: Updated `sglang_loopus/qwen4_exp_loopus.patch` for official upstream SGLang (`4852556f65`) including MTP draft `loop_config=None` compatibility (`1,668 tok/s` `G=8×8`, peak `2,198 tok/s`, `200 tok/s` `bs=1`) + LPT longest-first scheduling & decoupled async CPU verification.
+   - **Verified `nsys` & Lossless Parity (1× RTX PRO 6000 Blackwell 96 GB)**:
+
+| Workload | Before | After (P0–P6) | Speedup | GPU Busy (Before → After) | Numerical Parity |
+|---|---:|---:|---:|---|---|
+| RLTT Train Microbatch (`T=1,845`, p50) | `4,409.9 ms` | **`369.5 ms`** | **`11.94×`** | `45.1% → 76.0%` (`90.2%` peak) | `VAL4 K3 NLL`: `0.20415` vs `0.20415` |
+| RLTT Train Microbatch (`T=3,413`, mean) | `5,158.4 ms` | **`841.7 ms`** | **`6.13×`** | `58.2% → 95.2%` (`97.9%` peak) | `max\|ΔNLL\| = 0.00018` (`0.00e+00` det.) |
+| RLTT Train Microbatch (`T=8,077`, long) | `8,609.1 ms` | **`2,687.9 ms`** | **`3.20×`** | `70.2% → 98.1%` (`99.1%` peak) | `VAL16 max\|ΔNLL\| = 0.00069` |
+| SGLang `K=3` Sampling (Zero-Quant) | `~625 tok/s` | **`1,668 tok/s`** | **`2.67×`** | Native BF16 KV + FP32 SSM + MTP `NEXTN(3/4)` | 100% lossless speculative verification |
+| 100-Prompt RLTT Iter (`G=8, ep=1`) | `~150–175 min` | **`~46.8 min`** (`13–22m` upd) | **`3.1×–3.7×`** | `cudaStreamSynchronize` `5,181 → 181 ms` | Merged `RefLogP` bit-exact (`0.00e+00`) |
 
 ---
 
@@ -137,7 +155,7 @@ Both models were trained with the exact same LoopUS SFT recipe (`4k → 8k`, 80 
 | GPU Weight VRAM | `28.47 GB` / `39.97 GB` | **`36.64 GB` / `36.80 GB` / `36.80 GB`** |
 | Host CPU RAM (PLE N-gram) | `0 GB` | **`20.48 GB` (pinned host RAM)** |
 | KV Cache Capacity (BF16) | `443,934` / `230,600` tok | `1,157,184` / `1,151,936` / `640,512` tok |
-| High-Concurrency Throughput | `~560` / **`~390 tok/s`** | **`1,073` / `1,117` / `636 tok/s`** (BCB-Hard) |
+| High-Concurrency Throughput | `~560` / **`~390 tok/s`** | `1,073` / `1,117` / `636 tok/s` (**`1,668 tok/s` K=3 w/ MTP `NEXTN(3/4)`**) |
 
 ---
 
@@ -153,20 +171,23 @@ looped-Qwen3.8-Qwen4/
 │   ├── train_rlvr.py                      # Optional analytic STEM GRPO (RLVR) trainer
 │   └── eval_loopus.py                     # PyTorch K=1..4 & LoopCD evaluator
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8 (CPU N-gram + FP8 MoE) package
-│   ├── fp8_cpu_ngram.py                   # CPU-resident 20 GB FP8 N-gram + FP8 MoE + fast QSA
-│   ├── loopus_model.py                    # LoopUSQwen4 (v1 shared & v3 decoupled + Router LoRA + Cross-Length Distill + RLTT-GRPO)
+│   ├── fast_kernels.py                    # Lossless P0-P4 GPU kernels (Triton W8A16 Grouped MoE, Tiered QSA, GDN/RMSNorm, 1-Pass LMHead)
+│   ├── fp8_cpu_ngram.py                   # CPU-resident 20 GB FP8 N-gram + FP8 MoE loader (auto-applies fast_kernels)
+│   ├── loopus_model.py                    # LoopUSQwen4 (v1/v3 decoupled, Merged RefLogP, Pinned (h0,h1) Cache, SelCkpt, RLTT-GRPO)
 │   ├── prepare_data.py                    # Qwen4 native template 4k/8k JSONL packer (v1)
 │   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope dataset loader & 4k/8k/16k + distill-pair packer
 │   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT trainer (64 GB peak VRAM)
 │   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A decoupled latent SFT + cross-length self-distill trainer
-│   ├── rltt_rollout.py                    # LoopUS-v3 Stage 2B SGLang K=3 G=8 online rollout & parallel sandbox verifier
-│   ├── train_v3_rltt_grpo.py              # LoopUS-v3 Stage 2B balanced Dr.GRPO + Stage 2A ref KL RLTT trainer
+│   ├── rltt_rollout.py                    # Stage 2B zero-quant SGLang K=3 (MTP NEXTN) + LPT + decoupled async sandbox verifier
+│   ├── train_v3_rltt_grpo.py              # Stage 2B lossless P0-P5 balanced Dr.GRPO + Stage 2A ref KL RLTT trainer
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 evaluator
 ├── sglang_loopus/                         # Native SGLang LoopUS inference plugins
+│   ├── SGLANG_BASE_COMMIT.txt             # Tested official SGLang base commits (Qwen4: 4852556f65, Qwen3.8: d5101d1719)
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang runtime (BF16 LoRA hooks + gates)
 │   ├── qwen3_5_loopus.patch               # Minimal surgical patch for sglang qwen3_5.py
 │   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang runtime (v1 shared merge & v3 decoupled 1.14 GB virtual loop)
-│   ├── apply_qwen4_sglang_patch.py        # Idempotent Qwen4-Exp (v1+v3) + </think> parser patcher
+│   ├── qwen4_exp_loopus.patch             # Full upstream SGLang (4852556f65) patch: loop_config + v1/v3 LoopUS + MTP NEXTN + </think>
+│   ├── apply_qwen4_sglang_patch.py        # Idempotent Qwen4-Exp installer (upstream SGLang & pre-looped forks)
 │   └── verify_sglang_parity.py            # PyTorch vs SGLang parity verification tool
 └── scripts/                               # One-click training & serving scripts
     ├── apply_sglang_patch.sh              # One-click SGLang installer (Qwen3.8 + Qwen4)
@@ -199,13 +220,13 @@ SGLANG_DIR=/path/to/sglang bash scripts/apply_sglang_patch.sh
 
 ### 2. One-Click SGLang Serving (Auto-Download Adapter)
 
-#### Option A: Serve `Qwen4-35B-A3B-FP8` (`K=3`, CPU N-gram pinned)
+#### Option A: Serve `Qwen4-35B-A3B-FP8` (`K=3`, CPU N-gram + Lossless Native MTP `NEXTN(3/4)`)
 
 ```bash
-# Auto-download adapter from HuggingFace (add ADAPTER_HUB=modelscope for ModelScope)
+# Auto-download adapter from HuggingFace (add ADAPTER_HUB=modelscope for ModelScope; set ENABLE_MTP=0 to disable MTP)
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 ADAPTER_REPO=yhfgyyf/loop-Qwen4-35B-A3B-FP8 \
-LOOP_K=3 PORT=30029 \
+LOOP_K=3 ENABLE_MTP=1 PORT=30029 \
 bash scripts/serve_sglang_qwen4.sh
 ```
 
@@ -236,13 +257,14 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 bash scripts/train_qwen4_v3.sh
 ```
 
-#### Train `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B (Online Length-Aware RLTT-GRPO v2, ~74.9 GB Peak VRAM)
+#### Train `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B (Lossless P0–P6 Online RLTT-GRPO v2, ~67 GB Peak VRAM, ~47 min / 100 prompts)
 
 ```bash
+# Fast Triton/Flash/Flex kernels enabled automatically (set QWEN4_FAST_KERNELS=0 to compare baseline)
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 S2A_CKPT=./outputs/qwen4_35b_loopus_v3_stage2a/loopus_adapter.pt \
 PROMPTS_JSONL=/path/to/verifiable_prompts.jsonl \
-NUM_ITERS=2 \
+NUM_ITERS=2 EPOCHS=1 \
 bash scripts/train_qwen4_v3_rltt.sh
 ```
 

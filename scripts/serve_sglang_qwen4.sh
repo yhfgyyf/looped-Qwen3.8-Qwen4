@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# One-click SGLang Native LoopUS K-Loop OpenAI API Server for Qwen4-35B-A3B-FP8 (CPU N-gram).
+# One-click SGLang Native LoopUS K-Loop OpenAI API Server for Qwen4-35B-A3B-FP8 (CPU N-gram + Native MTP NEXTN).
 #
 # Supports:
 #   1) Auto-downloading the official adapter from HuggingFace or ModelScope:
 #      - HuggingFace: https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8
 #      - ModelScope : https://modelscope.cn/models/yhfgyyf/loop-Qwen4-35B-A3B-FP8
 #   2) Using a local adapter checkpoint via CKPT_PATH=/path/to/loopus_adapter.pt
+#   3) Zero-quant lossless native MTP speculative decoding (ENABLE_MTP=1 default -> ~1,668 tok/s G=8x8, ~200 tok/s bs=1)
 #
 # Usage (auto-download from HuggingFace):
 #   MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
@@ -13,16 +14,10 @@
 #   LOOP_K=3 PORT=30029 \
 #   bash scripts/serve_sglang_qwen4.sh
 #
-# Usage (auto-download from ModelScope):
-#   MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
-#   ADAPTER_REPO=yhfgyyf/loop-Qwen4-35B-A3B-FP8 ADAPTER_HUB=modelscope \
-#   LOOP_K=3 PORT=30029 \
-#   bash scripts/serve_sglang_qwen4.sh
-#
-# Usage (local checkpoint):
+# Usage (local checkpoint, disable MTP if needed):
 #   MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 #   CKPT_PATH=./checkpoints/loopus_adapter.pt \
-#   LOOP_K=3 PORT=30029 \
+#   LOOP_K=3 ENABLE_MTP=1 PORT=30029 \
 #   bash scripts/serve_sglang_qwen4.sh
 set -euo pipefail
 
@@ -40,8 +35,10 @@ CACHE_DIR="${CACHE_DIR:-$REPO_ROOT/work/adapters_qwen4}"
 LOOP_K="${LOOP_K:-3}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-30029}"
-CONTEXT_LENGTH="${CONTEXT_LENGTH:-16384}"
-MEM_FRACTION="${MEM_FRACTION:-0.85}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-20480}"
+MEM_FRACTION="${MEM_FRACTION:-0.90}"
+MAMBA_FULL_MEMORY_RATIO="${MAMBA_FULL_MEMORY_RATIO:-0.85}"
+ENABLE_MTP="${ENABLE_MTP:-1}"
 VIRTUAL_MODEL_DIR="${VIRTUAL_MODEL_DIR:-$REPO_ROOT/work/sglang_qwen4_virtual_k${LOOP_K}}"
 
 # Auto-download adapter if CKPT_PATH is not provided
@@ -82,7 +79,19 @@ echo "=== [1/2] Preparing 0-MB Qwen4 virtual K=${LOOP_K} model dir (CPU N-gram p
     --ckpt "$CKPT_PATH" \
     --num_loops "$LOOP_K"
 
-echo "=== [2/2] Starting SGLang Native Qwen4 LoopUS K=${LOOP_K} Server on http://${HOST}:${PORT} ==="
+MTP_ARGS=()
+if [ "$ENABLE_MTP" != "0" ]; then
+    MTP_ARGS+=(
+        --speculative-algorithm NEXTN
+        --speculative-num-steps 3
+        --speculative-eagle-topk 1
+        --speculative-num-draft-tokens 4
+    )
+    echo "=== [2/2] Starting SGLang Native Qwen4 LoopUS K=${LOOP_K} + Lossless MTP NEXTN(3/4) on http://${HOST}:${PORT} ==="
+else
+    echo "=== [2/2] Starting SGLang Native Qwen4 LoopUS K=${LOOP_K} on http://${HOST}:${PORT} ==="
+fi
+
 export SGLANG_QWEN4_LOOPUS_CKPT="$(realpath "$CKPT_PATH")"
 
 exec "$PYTHON_BIN" -m sglang.launch_server \
@@ -92,4 +101,6 @@ exec "$PYTHON_BIN" -m sglang.launch_server \
     --host "$HOST" \
     --port "$PORT" \
     --context-length "$CONTEXT_LENGTH" \
-    --mem-fraction-static "$MEM_FRACTION"
+    --mem-fraction-static "$MEM_FRACTION" \
+    --mamba-full-memory-ratio "$MAMBA_FULL_MEMORY_RATIO" \
+    "${MTP_ARGS[@]}"

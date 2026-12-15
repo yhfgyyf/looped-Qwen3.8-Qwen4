@@ -16,7 +16,7 @@
 `looped-Qwen3.8-Qwen4` 支持在 **单张 96 GB GPU** 上将预训练 FP8 模型后训练改造为 **循环深度潜空间推理模型（LoopUS）**，并原生接入 **SGLang** 享受 FP8 算子、每轮独立 KV/GDN 状态槽、Radix 前缀缓存与 CUDA Graph 满速推理：
 
 - **`Qwen3.8-27B-FP8`**（64 层稠密混合架构，每组 3×GatedDeltaNet + 1×Full Attention）：核心循环段 `L24..39`（`42.98M` 可训练参数，适配器 ~164 MB），SGLang `K=3` 吞吐 **~390 tok/s**。
-- **`Qwen4-35B-A3B-FP8`**（40 层 MoE 256 选 8 + 4-stream mHC + QSA/GatedDeltaNet + L1 PLE N-gram）：将 **20.48 GB PLE N-gram 表 100% 常驻主机 CPU 内存（GPU 显存占 0 MB）**，单卡 96 GB 训练峰值仅 `64.3 GB`（`~745 tok/s`），SGLang 推理权重仅 `36.80 GB` 且 BF16 Core LoRA 加载期零开销融合，`K=1` 吞吐 **~1,100 tok/s**、`K=3` 吞吐 **~625 tok/s**。
+- **`Qwen4-35B-A3B-FP8`**（40 层 MoE 256 选 8 + 4-stream mHC + QSA/GatedDeltaNet + L1 PLE N-gram）：将 **20.48 GB PLE N-gram 表 100% 常驻主机 CPU 内存（GPU 显存占 0 MB）**，单卡 96 GB 训练峰值 `64–67 GB`（内置无损 Triton W8A16 分组 MoE + 分级 Flash/Flex QSA + 单遍融合 LMHead 算子），SGLang 推理权重 `36.80 GB`（解耦虚拟循环仅 `+1.14 GB`），开启零量化原生无损 MTP `NEXTN(3/4)` 后 `K=3` 吞吐达 **`1,668 tok/s`**（`G=8×8` 并发 / 峰值 **`2,198 tok/s`** / 单流 `bs=1` **`200 tok/s`**）。
 
 ### 预训练适配器权重与训练数据集下载
 
@@ -45,11 +45,29 @@
    - **Stage 2B RLTT-GRPO v2（100 题在线试跑）**（`loopus_qwen4/rltt_rollout.py` + `loopus_qwen4/train_v3_rltt_grpo.py`）：2 轮在线迭代 × 50 道未见可验证题（`G=8`），采用 **Dr.GRPO 轨迹级正负 1:1 平衡归一化**、**Stage 2A 信任域 KL + 简单 token 基座 KL 双锚定**、难 token 深度增量引导及轻量跨长度自蒸馏回放。
    - 在完全相同的 60 题分层难集（`20` BigCodeBench-Hard + `20` LiveCodeBench v6 Med/Hard + `20` BeyondAIME）+ 160 题 Zero-Think MC Probe C（`Base 33 → Stage 2A K3 33 → RL100 v2 K3 35/160 [21.88%]`）上实测：
 
-| 思考预算 | `Base_K1`（平均思考 tok） | `Stage 2A K=2 / K=3`（平均思考 tok） | **`Stage 2B RL100 v2 K=2 / K=3`**（平均思考 tok / 共享压缩比） |
-|---|---|---|---|
-| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | **`20/60 (33.3%)`** / `17/60` (**`1,496`** / **`1,501`**, `K3 共享 0.863x`, 0 循环) |
-| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493 [-12.0%]`**, `K2 共享 0.765x`, `LCB 13/20`, 0 循环) |
-| **`32,768`（自然）** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059 [-5.6%]`**, **`K3 共享 0.838x`**, **`BCB 10/20 [-39.3% tok]`**) |
+| 思考预算 | `Base_K1`（平均思考 tok） | `Stage 2A K=2 / K=3`（平均思考 tok） | **`Stage 2B RL100 v2 K=2 / K=3`**（平均思考 tok / 共享比） | `Stage 2B RL500 ep=1 K=2 / K=3`（平均思考 tok / 共享比） |
+|---|---|---|---|---|
+| `2,048` | `17/60 (28.3%)` (`1,632`) | `14` / **`21/60 (35.0%)`** (`1,542` / `1,631`) | `20/60 (33.3%)` / `17/60` (**`1,496`** / `1,501`, `K3 0.863x`, 0 循环) | **`21/60 (35.0%)`** / `18/60` (`1,574` / `1,533`, `K2 0.929x`, 0 循环) |
+| **`8,192`** | `22/60 (36.7%)` (`5,106`) | `26` / `29/60 (48.3%)` (`4,823` / `4,497`) | **`30/60 (50.0%, +13.3%!)`** / `26/60` (**`4,493`**, `K2 0.765x`, `LCB 13/20`) | `27` / **`28/60 (46.7%)`** (`4,623` / `4,608`, **`K3 0.553x [-44.7% tok]`**, `LCB 11/20`) |
+| **`32,768`（自然）** | `30/60 (50.0%)` (`11,712`) | `31` / `29/60 (48.3%)` (`10,970` / `11,311`) | `27` / **`31/60 (51.7%!)`** (**`11,059`**, **`K3 0.838x`**, **`BCB 10/20`**) | `26` / `30/60 (50.0%)` (`12,895` / `11,941`, **`LCB 12/20`**, `BA 10/20`*) |
+
+   *\*长程扩展诊断：500 题（162 步）进一步拉升了 LCB 竞赛编程（32k `12/20`、8k `11/20`）与 8k 压缩比（共享 `0.553x`），但 Iter 3–5 在 `kl_s2a=0.03` 下出现策略过漂移（`kl_s2a 0.0008 → 0.0110`、`BeyondAIME 12 → 10/20`、Probe C K3 `35 → 32/160`）。超过 200 题的长程在线 RL 建议收紧 `kl_s2a_coef`、降低 LR 并仅在高通过率题组启用长度压缩奖励。*
+
+4. **无损 P0–P6 训练算子与 SGLang MTP 推理全栈加速（端到端提速 `3.1×–3.7×`）**：
+   - **`loopus_qwen4/fast_kernels.py`（默认自动启用，可设 `QWEN4_FAST_KERNELS=0` 关闭）**：
+     - **P0**：零同步融合 Triton W8A16 Block128 分组 MoE（`FP8MoE` 提速 **`21.9×`**，0 次 CPU-GPU 同步、0 字节 BF16 专家显存物化、无原子加比特级确定性）。
+     - **P2–P4**：分级无损 QSA（`T<=2048` 直连 Flash/CuDNN 因果 SDPA `7.54×` + `T>2048` GPU `BlockMask` SM120 安全 `FlexAttention`）、`fla` Triton `causal_conv1d` + 精确 Sigmoid Triton `RMSNormGated` + 单遍 Triton `RMSNorm`、单遍融合分块 `lm_head` RLTT-PG 损失（`3.94×`，消除 FP32 `[C, 248320]` 显存分配）。
+     - **P1 & P5**：合并 `RefLogP-cur/S2A`（`<0.5 ms` GPU 适配器原地切换）+ 主机 Pinned RAM `(h0, h1)` 缓存与异步 CUDA Copy Stream H2D 预取（每条轨迹跳过 28 个冻结层）+ QSA 优先显存受限选择性重计算（96 GB 单卡峰值稳在 `~64–67 GB`）。
+   - **P6 零量化无损 SGLang `K=3` + 原生 MTP `NEXTN(3/4)`**：已同步更新官方上游 SGLang（`4852556f65`）完整补丁 [qwen4_exp_loopus.patch](sglang_loopus/qwen4_exp_loopus.patch)，含 MTP Draft 模型 `loop_config=None` 兼容修复（`K=3` 吞吐 `1,668 tok/s` / 峰值 `2,198 tok/s` / `bs=1` `200 tok/s`），并配合 LPT 最长任务优先调度与解耦异步 CPU 沙盒验真。
+   - **`nsys` 硬件画像与严格无损对齐实测（1× RTX PRO 6000 Blackwell 96 GB）**：
+
+| 负载场景 | 优化前 | 优化后 (P0–P6) | 提速倍率 | GPU 硬件利用率（前 → 后） | 数值无损对齐验证 |
+|---|---:|---:|---:|---|---|
+| RLTT 训练单步 (`T=1,845`, p50) | `4,409.9 ms` | **`369.5 ms`** | **`11.94×`** | `45.1% → 76.0%`（峰值 `90.2%`） | `VAL4 K3 NLL`：`0.20415` vs `0.20415` |
+| RLTT 训练单步 (`T=3,413`, 均值) | `5,158.4 ms` | **`841.7 ms`** | **`6.13×`** | `58.2% → 95.2%`（峰值 `97.9%`） | `max\|ΔNLL\| = 0.00018`（`0.00e+00` 确定性） |
+| RLTT 训练单步 (`T=8,077`, 长序列) | `8,609.1 ms` | **`2,687.9 ms`** | **`3.20×`** | `70.2% → 98.1%`（峰值 `99.1%`） | `VAL16 max\|ΔNLL\| = 0.00069` |
+| SGLang `K=3` 零量化采样 | `~625 tok/s` | **`1,668 tok/s`** | **`2.67×`** | 原生 BF16 KV + FP32 SSM + MTP `NEXTN(3/4)` | 100% 无损投机采样校验 |
+| 100 题 RLTT 整轮 (`G=8, ep=1`) | `~150–175 min` | **`~46.8 min`**（更新 `13–22m`） | **`3.1×–3.7×`** | `cudaStreamSynchronize` `5,181 → 181 ms` | 合并 `RefLogP` 比特级一致（`0.00e+00`） |
 
 ---
 
@@ -137,7 +155,7 @@
 | GPU 权重显存占用 | `28.47 GB` / `39.97 GB` | **`36.64 GB` / `36.80 GB` / `36.80 GB`** |
 | 主机内存占用（PLE N-gram） | `0 GB` | **`20.48 GB`（pinned host RAM）** |
 | KV Cache 容量 (BF16) | `443,934` / `230,600` tok | `1,157,184` / `1,151,936` / `640,512` tok |
-| 高并发推理吞吐 | `~560` / **`~390 tok/s`** | **`1,073` / `1,117` / `636 tok/s`**（BCB-Hard） |
+| 高并发推理吞吐 | `~560` / **`~390 tok/s`** | `1,073` / `1,117` / `636 tok/s`（**开启 MTP `NEXTN(3/4)` 后 `K=3` 达 `1,668 tok/s`**） |
 
 ---
 
@@ -153,20 +171,23 @@ looped-Qwen3.8-Qwen4/
 │   ├── train_rlvr.py                      # 可选解析 STEM GRPO (RLVR) 训练脚本
 │   └── eval_loopus.py                     # PyTorch K=1..4 与 LoopCD 多选基准评测脚本
 ├── loopus_qwen4/                          # Qwen4-35B-A3B-FP8（CPU N-gram + FP8 MoE）核心包
-│   ├── fp8_cpu_ngram.py                   # 20 GB CPU N-gram + FP8 MoE + 向量化 QSA
-│   ├── loopus_model.py                    # LoopUSQwen4（支持 v1 共享与 v3 零遗忘解耦 + Router LoRA + 跨长度自蒸馏 + RLTT-GRPO）
+│   ├── fast_kernels.py                    # 无损 P0-P4 GPU 算子（Triton W8A16 分组 MoE、分级 QSA、GDN/RMSNorm、单遍 LMHead）
+│   ├── fp8_cpu_ngram.py                   # 20 GB CPU N-gram + FP8 MoE 加载器（默认自动注入 fast_kernels）
+│   ├── loopus_model.py                    # LoopUSQwen4（v1/v3 解耦、合并 RefLogP、Pinned (h0,h1) 缓存、选择性重计算、RLTT-GRPO）
 │   ├── prepare_data.py                    # Qwen4 原生模板 4k/8k JSONL 数据打包器（v1）
 │   ├── prepare_v3_data.py                 # LoopUS-v3 HF/ModelScope 数据加载与 4k/8k/16k + 自蒸馏对打包器
 │   ├── train_sft.py                       # 4k->8k LoopUS v1 SFT 训练脚本（单卡 64 GB 峰值）
 │   ├── train_v3_latent.py                 # LoopUS-v3 Stage 2A 解耦潜空间 SFT + 跨长度自蒸馏训练脚本
-│   ├── rltt_rollout.py                    # LoopUS-v3 Stage 2B SGLang K=3 G=8 在线采样与并行沙盒验真脚本
-│   ├── train_v3_rltt_grpo.py              # LoopUS-v3 Stage 2B 正负平衡 Dr.GRPO + Stage 2A KL 在线 RL 训练脚本
+│   ├── rltt_rollout.py                    # Stage 2B 零量化 SGLang K=3 (MTP NEXTN) + LPT + 解耦异步沙盒验真脚本
+│   ├── train_v3_rltt_grpo.py              # Stage 2B 无损 P0-P5 正负平衡 Dr.GRPO + Stage 2A KL 在线 RL 训练脚本
 │   └── eval_loopus.py                     # PyTorch Base & K=1..4 多选评测脚本
 ├── sglang_loopus/                         # SGLang 原生 LoopUS 推理插件
+│   ├── SGLANG_BASE_COMMIT.txt             # 已验证的官方 SGLang 基线提交（Qwen4: 4852556f65，Qwen3.8: d5101d1719）
 │   ├── qwen3_5_loopus.py                  # Qwen3.5/3.8 SGLang 运行时（BF16 LoRA Hook + 门控）
 │   ├── qwen3_5_loopus.patch               # SGLang qwen3_5.py 最小侵入补丁
 │   ├── qwen4_exp_loopus.py                # Qwen4-Exp SGLang 运行时（支持 v1 共享融合与 v3 1.14 GB 解耦虚拟循环层）
-│   ├── apply_qwen4_sglang_patch.py        # 幂等 Qwen4-Exp（v1+v3）+ </think> 特殊 token 保留补丁
+│   ├── qwen4_exp_loopus.patch             # 官方上游 SGLang (4852556f65) 完整补丁：loop_config + v1/v3 LoopUS + MTP NEXTN + </think>
+│   ├── apply_qwen4_sglang_patch.py        # 幂等 Qwen4-Exp 安装器（兼容官方上游 SGLang 与预循环分支）
 │   └── verify_sglang_parity.py            # PyTorch vs SGLang 逐 token 对齐校验脚本
 └── scripts/                               # 一键训练与推理启动脚本
     ├── apply_sglang_patch.sh              # 一键给本地 SGLang 安装 Qwen3.8 + Qwen4 插件
@@ -199,13 +220,13 @@ SGLANG_DIR=/path/to/sglang bash scripts/apply_sglang_patch.sh
 
 ### 2. 一键启动 SGLang 推理服务（支持自动下载官方权重）
 
-#### 方案 A：启动 `Qwen4-35B-A3B-FP8`（`K=3`，CPU 内存常驻 N-gram）
+#### 方案 A：启动 `Qwen4-35B-A3B-FP8`（`K=3`，CPU N-gram + 原生无损 MTP `NEXTN(3/4)`）
 
 ```bash
-# 从 ModelScope 自动下载（如需 HuggingFace 可省略 ADAPTER_HUB=modelscope）
+# 从 ModelScope 自动下载（如需 HuggingFace 可省略 ADAPTER_HUB=modelscope；设 ENABLE_MTP=0 可关闭 MTP）
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 ADAPTER_REPO=yhfgyyf/loop-Qwen4-35B-A3B-FP8 ADAPTER_HUB=modelscope \
-LOOP_K=3 PORT=30029 \
+LOOP_K=3 ENABLE_MTP=1 PORT=30029 \
 bash scripts/serve_sglang_qwen4.sh
 ```
 
@@ -237,13 +258,14 @@ DATASET_HUB=modelscope \
 bash scripts/train_qwen4_v3.sh
 ```
 
-#### 训练 `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B（长度感知在线 RLTT-GRPO v2，峰值显存 ~74.9 GB）
+#### 训练 `Qwen4-35B-A3B-FP8` LoopUS-v3 Stage 2B（无损 P0–P6 在线 RLTT-GRPO v2，峰值显存 ~67 GB，每 100 题 ~47 分钟）
 
 ```bash
+# 默认自动启用 Triton/Flash/Flex 无损算子（设 QWEN4_FAST_KERNELS=0 可退回基线对比）
 MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
 S2A_CKPT=./outputs/qwen4_35b_loopus_v3_stage2a/loopus_adapter.pt \
 PROMPTS_JSONL=/path/to/verifiable_prompts.jsonl \
-NUM_ITERS=2 \
+NUM_ITERS=2 EPOCHS=1 \
 bash scripts/train_qwen4_v3_rltt.sh
 ```
 

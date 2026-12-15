@@ -56,6 +56,9 @@ class GroupedRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and x.dtype == torch.bfloat16 and self.group_size <= 4096:
+            from .fast_kernels import fused_rmsnorm
+            return fused_rmsnorm(x, self.weight, self.group_size, eps=self.eps, w_offset=0.0)
         orig_shape = x.shape
         xf = x.float().view(*orig_shape[:-1], -1, self.group_size)
         y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -519,28 +522,34 @@ class LoopUSQwen4(nn.Module):
         text_position_ids = position_ids[0]
         rope_position_ids = position_ids[1:]
 
-        mask_kwargs = {
-            "config": tm.config,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "past_key_values": None,
-            "position_ids": text_position_ids,
-            "allow_is_causal_skip": False,
-        }
-        causal_mask_mapping = {
-            "indexed_attention": create_causal_mask(**mask_kwargs),
-            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-        }
-        conv_mask = causal_mask_mapping["linear_attention"]
-        ple_input_ids = input_ids
-        if tm.config.ple_layer_ids and conv_mask is not None:
-            eos_id = tm.config.eos_token_id
-            eos_id = eos_id[0] if isinstance(eos_id, list) else eos_id
-            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_id)
+        if attention_mask is None and getattr(self.base, "_use_fast_kernels", False) and B == 1:
+            attn_mask = None
+            conv_mask = None
+            ple_input_ids = input_ids
+        else:
+            mask_kwargs = {
+                "config": tm.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "past_key_values": None,
+                "position_ids": text_position_ids,
+                "allow_is_causal_skip": False,
+            }
+            causal_mask_mapping = {
+                "indexed_attention": create_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
+            attn_mask = causal_mask_mapping["indexed_attention"]
+            conv_mask = causal_mask_mapping["linear_attention"]
+            ple_input_ids = input_ids
+            if tm.config.ple_layer_ids and conv_mask is not None:
+                eos_id = tm.config.eos_token_id
+                eos_id = eos_id[0] if isinstance(eos_id, list) else eos_id
+                ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_id)
 
         position_embeddings = tm.rotary_emb(inputs_embeds, rope_position_ids)
         h_init = inputs_embeds.repeat(1, 1, self.hc_count)  # [B, T, 8192]
-        return h_init, position_embeddings, causal_mask_mapping["indexed_attention"], conv_mask, ple_input_ids
+        return h_init, position_embeddings, attn_mask, conv_mask, ple_input_ids
 
     def _run_layer(self, layer_idx: int, h: torch.Tensor, pos_emb, attn_mask, conv_mask, ple_input_ids, use_ckpt: bool = False, lora_enabled: bool = False):
         layer = self.base.model.layers[layer_idx]
@@ -566,14 +575,16 @@ class LoopUSQwen4(nn.Module):
             ple_input_ids=ple_input_ids,
         )
 
-    def _run_core(self, h: torch.Tensor, pos_emb, attn_mask, conv_mask, use_ckpt: bool = False, lora_enabled: bool = False):
+    def _run_core(self, h: torch.Tensor, pos_emb, attn_mask, conv_mask, use_ckpt: bool = False, lora_enabled: bool = False, ckpt_flags: Optional[dict[int, bool]] = None):
         for i in range(self.cfg.loop_start, self.cfg.loop_end + 1):
-            h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, None, use_ckpt=use_ckpt, lora_enabled=lora_enabled)
+            c_i = ckpt_flags[i] if ckpt_flags is not None else use_ckpt
+            h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, None, use_ckpt=c_i, lora_enabled=lora_enabled)
         return h
 
-    def _run_decoder(self, h: torch.Tensor, pos_emb, attn_mask, conv_mask, use_ckpt: bool = False):
+    def _run_decoder(self, h: torch.Tensor, pos_emb, attn_mask, conv_mask, use_ckpt: bool = False, ckpt_flags: Optional[dict[int, bool]] = None):
         for i in range(self.cfg.loop_end + 1, self.num_layers):
-            h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, None, use_ckpt=use_ckpt, lora_enabled=False)
+            c_i = ckpt_flags[i] if ckpt_flags is not None else use_ckpt
+            h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, None, use_ckpt=c_i, lora_enabled=False)
         # Collapse 4-stream [B, T, 8192] -> [B, T, 2048] via hyper_connection_mixer!
         if use_ckpt and h.requires_grad:
             return checkpoint(self.base.model.hyper_connection_mixer, h, use_reentrant=False)
@@ -940,6 +951,42 @@ class LoopUSQwen4(nn.Module):
         }
 
     @torch.no_grad()
+    def get_trainable_state_gpu(self) -> dict[str, torch.Tensor]:
+        """Snapshot all trainable adapter parameters on GPU (~150 MB) for <0.5ms adapter swapping."""
+        return {k: v.detach().clone() for k, v in self.named_parameters() if v.requires_grad}
+
+    @torch.no_grad()
+    def load_trainable_state_gpu(self, sd_gpu: dict[str, torch.Tensor]):
+        """Restore trainable adapter parameters in-place on GPU in <0.5ms."""
+        pmap = dict(self.named_parameters())
+        for k, v in sd_gpu.items():
+            pmap[k].data.copy_(v)
+
+    @torch.no_grad()
+    def _prepare_rope_only(self, pos_1d: torch.Tensor, ref_tensor: torch.Tensor):
+        rope_pos = pos_1d.view(1, 1, -1).expand(3, 1, -1)
+        return self.base.model.rotary_emb(ref_tensor, rope_pos)
+
+    def _build_selective_ckpt_plan(self, T: int, selective_ckpt: bool, target_gb: float = 68.0) -> dict[int, dict[int, bool]]:
+        """QSA-first VRAM-bounded selective checkpoint plan for k in (2, 3), keeping peak <= ~68 GB on 96 GB GPU."""
+        # Layer indices executed per pass k: Core L12..27 (16) + Dec L28..39 (12) = 28 per loop -> 56 total
+        core_ids = list(range(self.cfg.loop_start, self.cfg.loop_end + 1))
+        dec_ids = list(range(self.cfg.loop_end + 1, self.num_layers))
+        if not selective_ckpt:
+            return {k: {i: True for i in core_ids + dec_ids} for k in (2, 3)}
+
+        base_gb = 38.5 + 2.5 * (T / 1000.0)
+        per_layer_gb = 0.215 * (T / 1000.0)
+        n_no_ckpt = min(56, max(0, int((target_gb - base_gb) / max(per_layer_gb, 1e-4))))
+
+        # Prioritize skipping checkpoint on QSA layers FIRST (highest recompute ms per GB!), then Decoder, then Core
+        layers = self.base.model.layers
+        qsa_slots = [(k, i) for k in (3, 2) for i in (dec_ids + core_ids) if layers[i].layer_type != "linear_attention"]
+        gdn_slots = [(k, i) for k in (3, 2) for i in (dec_ids + core_ids) if layers[i].layer_type == "linear_attention"]
+        skip_set = set((qsa_slots + gdn_slots)[:n_no_ckpt])
+        return {k: {i: ((k, i) not in skip_set) for i in core_ids + dec_ids} for k in (2, 3)}
+
+    @torch.no_grad()
     def compute_rltt_ref_logps(
         self,
         input_ids: torch.Tensor,
@@ -950,10 +997,31 @@ class LoopUSQwen4(nn.Module):
 
         Returns CPU float32 tensors of shape [L_resp] where L_resp = T - resp_start.
         """
+        return self.compute_rltt_ref_logps_and_cache(
+            input_ids, resp_start=resp_start, num_loops=num_loops,
+            s2a_sd_gpu=None, cur_sd_gpu=None, cache_h01=False,
+        )
+
+    @torch.no_grad()
+    def compute_rltt_ref_logps_and_cache(
+        self,
+        input_ids: torch.Tensor,
+        resp_start: int,
+        num_loops: int = 3,
+        s2a_sd_gpu: Optional[dict[str, torch.Tensor]] = None,
+        cur_sd_gpu: Optional[dict[str, torch.Tensor]] = None,
+        cache_h01: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Merged RefLogP-cur + RefLogP-S2A sharing Frozen Encoder + Base K=1 + optional CPU pinned (h0, h1) cache."""
         assert not self.cfg.share_lora_k1, "RLTT-GRPO requires share_lora_k1=False (K=1 === Base)"
         assert input_ids.shape[0] == 1 and 1 <= resp_start < input_ids.shape[1]
         T = input_ids.shape[1]
         targets = input_ids[0, resp_start:T]
+        use_fast = getattr(self.base, "_use_fast_kernels", False)
+        if use_fast:
+            from .fast_kernels import fast_chunked_target_logp_nograd as _logp_fn
+        else:
+            _logp_fn = _chunked_target_logp_nograd
 
         h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
         for i in range(self.cfg.loop_start):
@@ -961,14 +1029,15 @@ class LoopUSQwen4(nn.Module):
         h0 = h
 
         # K=1 === untouched Base
-        h_prev = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
-        dec1 = self._run_decoder(h_prev, pos_emb, attn_mask, conv_mask, use_ckpt=False)
-        base_logp = _chunked_target_logp_nograd(
+        h1 = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+        dec1 = self._run_decoder(h1, pos_emb, attn_mask, conv_mask, use_ckpt=False)
+        base_logp = _logp_fn(
             dec1[0, resp_start - 1 : T - 1, :], self.base.lm_head.weight, targets, self.cfg.ce_chunk_size
         ).cpu()
         del dec1
 
         out = {"base_logp": base_logp}
+        h_prev = h1
         for k in range(2, num_loops + 1):
             g_in = self.in_gate(h0, h_prev)
             step_e = self.step_embed.weight[k - 1].to(h0.dtype).view(1, 1, -1)
@@ -977,10 +1046,39 @@ class LoopUSQwen4(nn.Module):
             g_out = self.out_gate(h_prev, u_k)
             h_prev = h_prev + g_out * (u_k - h_prev)
             dec_k = self._run_decoder(h_prev, pos_emb, attn_mask, conv_mask, use_ckpt=False)
-            out[f"old_logp_k{k}"] = _chunked_target_logp_nograd(
+            out[f"old_logp_k{k}"] = _logp_fn(
                 dec_k[0, resp_start - 1 : T - 1, :], self.base.lm_head.weight, targets, self.cfg.ce_chunk_size
             ).cpu()
             del dec_k
+
+        # Merged Stage 2A reference pass reusing EXACT SAME (h0, h1) — zero Enc/BaseK1/BaseDec recompute!
+        if s2a_sd_gpu is not None:
+            assert cur_sd_gpu is not None, "cur_sd_gpu required when s2a_sd_gpu is provided"
+            self.load_trainable_state_gpu(s2a_sd_gpu)
+            h_prev_s2a = h1
+            for k in range(2, num_loops + 1):
+                g_in = self.in_gate(h0, h_prev_s2a)
+                step_e = self.step_embed.weight[k - 1].to(h0.dtype).view(1, 1, -1)
+                h_in = h0 + g_in * (h_prev_s2a - h0) + step_e
+                u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=True)
+                g_out = self.out_gate(h_prev_s2a, u_k)
+                h_prev_s2a = h_prev_s2a + g_out * (u_k - h_prev_s2a)
+                dec_k = self._run_decoder(h_prev_s2a, pos_emb, attn_mask, conv_mask, use_ckpt=False)
+                out[f"s2a_logp_k{k}"] = _logp_fn(
+                    dec_k[0, resp_start - 1 : T - 1, :], self.base.lm_head.weight, targets, self.cfg.ce_chunk_size
+                ).cpu()
+                del dec_k
+            self.load_trainable_state_gpu(cur_sd_gpu)
+
+        if cache_h01:
+            # Store compact [1, T, 8192] BF16 in pinned CPU RAM (~110 MB per T=3413 traj)
+            h0_cpu = torch.empty(h0.shape, dtype=h0.dtype, pin_memory=True)
+            h1_cpu = torch.empty(h1.shape, dtype=h1.dtype, pin_memory=True)
+            h0_cpu.copy_(h0, non_blocking=False)
+            h1_cpu.copy_(h1, non_blocking=False)
+            out["h0_cpu"] = h0_cpu
+            out["h1_cpu"] = h1_cpu
+
         return out
 
     def forward_train_v3_rltt_grpo(
@@ -1002,11 +1100,14 @@ class LoopUSQwen4(nn.Module):
         depth_inc_coef: float = 0.08,
         hard_nll_thresh: float = 0.25,
         k2_weight: float = 0.25,
+        cached_h0: Optional[torch.Tensor] = None,
+        cached_h1: Optional[torch.Tensor] = None,
+        selective_ckpt: bool = False,
     ) -> dict:
         """Stage 2B v2 Length-Aware RLTT-GRPO (Balanced Dr.GRPO + Stage2A ref KL + easy-only Base KL + multi-depth credit).
 
-        Returns `loss_mean` (per-token mean over L_resp so every trajectory in a group carries equal 1/G weight,
-        guaranteeing exact 1.00x Pos/Neg gradient mass balance regardless of truncated failure length!).
+        Supports P1 cached (h0, h1) skipping 28 frozen layers, P4 1-pass fused chunked RLTT-PG LMHead,
+        and P5 dynamic selective checkpointing.
         """
         assert not self.cfg.share_lora_k1, "forward_train_v3_rltt_grpo requires share_lora_k1=False"
         assert input_ids.shape[0] == 1 and num_loops == 3
@@ -1015,43 +1116,60 @@ class LoopUSQwen4(nn.Module):
         assert L_resp > 0 and base_logp.shape[0] == L_resp
         targets = input_ids[0, resp_start:T]
         dev = input_ids.device
+        use_fast = getattr(self.base, "_use_fast_kernels", False)
 
-        base_lp = base_logp.to(device=dev, dtype=torch.float32)
+        base_lp = base_logp.to(device=dev, dtype=torch.float32, non_blocking=True)
         old_lp_map = {
-            2: old_logp_k2.to(device=dev, dtype=torch.float32),
-            3: old_logp_k3.to(device=dev, dtype=torch.float32),
+            2: old_logp_k2.to(device=dev, dtype=torch.float32, non_blocking=True),
+            3: old_logp_k3.to(device=dev, dtype=torch.float32, non_blocking=True),
         }
         s2a_lp_map = {
-            2: (s2a_logp_k2 if s2a_logp_k2 is not None else old_logp_k2).to(device=dev, dtype=torch.float32),
-            3: (s2a_logp_k3 if s2a_logp_k3 is not None else old_logp_k3).to(device=dev, dtype=torch.float32),
+            2: (s2a_logp_k2 if s2a_logp_k2 is not None else old_logp_k2).to(device=dev, dtype=torch.float32, non_blocking=True),
+            3: (s2a_logp_k3 if s2a_logp_k3 is not None else old_logp_k3).to(device=dev, dtype=torch.float32, non_blocking=True),
         }
 
-        # 1. Frozen Encoder + Untouched Base Pass k=1 (no_grad!)
-        with torch.no_grad():
-            h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
-            for i in range(self.cfg.loop_start):
-                h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, ple_ids, use_ckpt=False, lora_enabled=False)
-            h0 = h
-            h1 = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+        # 1. Frozen Encoder + Untouched Base Pass k=1 (reuse cached_h0/h1 if provided -> skip 28 frozen layers!)
+        if cached_h0 is not None and cached_h1 is not None:
+            with torch.no_grad():
+                h0_det = cached_h0.detach()
+                h_prev = cached_h1.detach()
+                pos_emb = self._prepare_rope_only(torch.arange(T, device=dev, dtype=torch.long), h0_det)
+                if use_fast:
+                    attn_mask = None
+                    conv_mask = None
+                else:
+                    _, _, attn_mask, conv_mask, _ = self._prepare_inputs(input_ids)
+        else:
+            with torch.no_grad():
+                h, pos_emb, attn_mask, conv_mask, ple_ids = self._prepare_inputs(input_ids)
+                for i in range(self.cfg.loop_start):
+                    h = self._run_layer(i, h, pos_emb, attn_mask, conv_mask, ple_ids, use_ckpt=False, lora_enabled=False)
+                h0 = h
+                h1 = self._run_core(h0, pos_emb, attn_mask, conv_mask, use_ckpt=False, lora_enabled=False)
+            h0_det = h0.detach()
+            h_prev = h1.detach()
 
-        h0_det = h0.detach()
-        h_prev = h1.detach()
         c_sz = self.cfg.ce_chunk_size
         adv = float(advantage)
+        ckpt_plan = self._build_selective_ckpt_plan(T, selective_ckpt and use_fast)
 
         loss_sums = {}
         k2_logp_det = None
         stats = {"L_resp": L_resp}
+        if use_fast:
+            from .fast_kernels import fused_chunked_rltt_pg_loss
+            adv_per_tok = torch.full((L_resp,), adv, dtype=torch.float32, device=dev)
+            tok_weight = torch.ones((L_resp,), dtype=torch.float32, device=dev)
 
         # 2. Trainable Loop Passes k=2, 3 (Loop-Only Core LoRA + Router LoRA ON)
         for k in (2, 3):
             g_in = self.in_gate(h0_det, h_prev)
             step_e = self.step_embed.weight[k - 1].to(h0_det.dtype).view(1, 1, -1)
             h_in = h0_det + g_in * (h_prev - h0_det) + step_e
-            u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=True, lora_enabled=True)
+            u_k = self._run_core(h_in, pos_emb, attn_mask, conv_mask, use_ckpt=True, lora_enabled=True, ckpt_flags=ckpt_plan[k])
             g_out = self.out_gate(h_prev, u_k)
             h_k = h_prev + g_out * (u_k - h_prev)
-            dec_k = self._run_decoder(h_k, pos_emb, attn_mask, conv_mask, use_ckpt=True)
+            dec_k = self._run_decoder(h_k, pos_emb, attn_mask, conv_mask, use_ckpt=False, ckpt_flags=ckpt_plan[k])
 
             h_resp = dec_k[0, resp_start - 1 : T - 1, :]
             old_lp = old_lp_map[k]
@@ -1059,9 +1177,32 @@ class LoopUSQwen4(nn.Module):
             cur_k2_ref = k2_logp_det if k == 3 else None
             cur_d_coef = depth_inc_coef if k == 3 else 0.0
 
-            # Exact telemetry + k2 detached logp for k3 depth-increment guidance
+            if use_fast:
+                # P4: 1-Pass Fused Chunked RLTT-PG Linear+CE (computes loss, cur_lp, AND d_h_unit in 1 pass!)
+                l_sum, cur_lp = fused_chunked_rltt_pg_loss(
+                    h_resp, self.base.lm_head.weight, targets,
+                    old_lp, base_lp, s2a_lp, cur_k2_ref,
+                    adv_per_tok, tok_weight,
+                    clip_low, clip_high, kl_s2a_coef, kl_easy_base_coef,
+                    easy_nll_thresh, cur_d_coef, hard_nll_thresh, c_sz,
+                )
+            else:
+                with torch.no_grad():
+                    cur_lp = _chunked_target_logp_nograd(h_resp.detach(), self.base.lm_head.weight, targets, c_sz)
+                l_sum = h0_det.new_zeros((), dtype=torch.float32)
+                for s in range(0, L_resp, c_sz):
+                    e = min(s + c_sz, L_resp)
+                    k2_c = cur_k2_ref[s:e] if cur_k2_ref is not None else None
+                    l_sum = l_sum + checkpoint(
+                        _chunked_rltt_pg_block,
+                        h_resp[s:e], self.base.lm_head.weight, targets[s:e],
+                        old_lp[s:e], base_lp[s:e], s2a_lp[s:e], k2_c,
+                        adv, clip_low, clip_high, kl_s2a_coef, kl_easy_base_coef,
+                        easy_nll_thresh, cur_d_coef, hard_nll_thresh,
+                        use_reentrant=False,
+                    )
+
             with torch.no_grad():
-                cur_lp = _chunked_target_logp_nograd(h_resp.detach(), self.base.lm_head.weight, targets, c_sz)
                 ratio_k = (cur_lp - old_lp).clamp(-5.0, 5.0).exp()
                 clipped = (
                     ((adv > 0.0) & (ratio_k > 1.0 + clip_high))
@@ -1082,29 +1223,6 @@ class LoopUSQwen4(nn.Module):
                 if k == 2:
                     k2_logp_det = cur_lp
 
-            l_sum = h0_det.new_zeros((), dtype=torch.float32)
-            for s in range(0, L_resp, c_sz):
-                e = min(s + c_sz, L_resp)
-                k2_c = cur_k2_ref[s:e] if cur_k2_ref is not None else None
-                l_sum = l_sum + checkpoint(
-                    _chunked_rltt_pg_block,
-                    h_resp[s:e],
-                    self.base.lm_head.weight,
-                    targets[s:e],
-                    old_lp[s:e],
-                    base_lp[s:e],
-                    s2a_lp[s:e],
-                    k2_c,
-                    adv,
-                    clip_low,
-                    clip_high,
-                    kl_s2a_coef,
-                    kl_easy_base_coef,
-                    easy_nll_thresh,
-                    cur_d_coef,
-                    hard_nll_thresh,
-                    use_reentrant=False,
-                )
             loss_sums[k] = l_sum
             del dec_k
             h_prev = h_k
@@ -1112,6 +1230,172 @@ class LoopUSQwen4(nn.Module):
         total_loss_sum = (1.0 - k2_weight) * loss_sums[3] + k2_weight * loss_sums[2]
         total_loss_mean = total_loss_sum / float(L_resp)
         stats["loss_sum"] = total_loss_sum
+        stats["loss_mean_tensor"] = total_loss_mean
+        stats["loss_mean"] = float(total_loss_mean.detach().item())
+        stats["depth_gain_k23"] = stats["mean_logp_k3"] - stats["mean_logp_k2"]
+        return stats
+
+    def forward_train_v3_rltt_grpo_packed(
+        self,
+        trajs: list[dict],
+        refs_list: list[dict],
+        cached_h01_list: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        num_loops: int = 3,
+        clip_low: float = 0.20,
+        clip_high: float = 0.28,
+        kl_s2a_coef: float = 0.03,
+        kl_easy_base_coef: float = 0.01,
+        easy_nll_thresh: float = 0.15,
+        depth_inc_coef: float = 0.08,
+        hard_nll_thresh: float = 0.25,
+        k2_weight: float = 0.25,
+        selective_ckpt: bool = True,
+    ) -> dict:
+        """P5b: Zero-padding Varlen Sequence Packing for multiple short trajectories (each T_i <= 2048).
+
+        Uses exact document-isolated `cu_seqlens` (fla Triton conv1d & GDN) + block-diagonal causal FlexAttention
+        (exact QSA since every doc <= 2048!) + exact Dr.GRPO per-trajectory 1/L_resp_i mean weighting.
+        Returns `loss_mean_tensor` = (1/P) * sum_{i=1..P} loss_mean_i.
+        """
+        from .fast_kernels import (
+            clear_packed_context,
+            fused_chunked_rltt_pg_loss,
+            prepare_doc_causal_flex_args,
+            set_packed_context,
+        )
+
+        assert not self.cfg.share_lora_k1 and num_loops == 3
+        assert getattr(self.base, "_use_fast_kernels", False), "Packed training requires fast kernels enabled!"
+        P = len(trajs)
+        assert P >= 2
+        dev = next(self.parameters()).device
+
+        lens = [len(t["full_ids"]) for t in trajs]
+        max_doc_len = max(lens)
+        assert max_doc_len <= 2048, f"Packed QSA requires each trajectory <= 2048 tokens, got {max_doc_len}"
+        T_pack = sum(lens)
+
+        # Build cu_seqlens, per-doc position_ids, and doc_ids on GPU
+        cu_list = [0]
+        pos_parts, doc_parts = [], []
+        resp_h_indices, target_parts = [], []
+        base_parts, old2_parts, old3_parts, s2a2_parts, s2a3_parts = [], [], [], [], []
+        adv_parts, weight_parts = [], []
+        offset = 0
+        tot_resp = 0
+        for idx, (t, r) in enumerate(zip(trajs, refs_list)):
+            Ti = len(t["full_ids"])
+            rs = int(t["resp_start"])
+            Lr = Ti - rs
+            tot_resp += Lr
+            cu_list.append(offset + Ti)
+            pos_parts.append(torch.arange(Ti, dtype=torch.long, device=dev))
+            doc_parts.append(torch.full((Ti,), idx, dtype=torch.int32, device=dev))
+            resp_h_indices.append(torch.arange(offset + rs - 1, offset + Ti - 1, dtype=torch.long, device=dev))
+            target_parts.append(torch.tensor(t["full_ids"][rs:Ti], dtype=torch.long, device=dev))
+            base_parts.append(r["base_logp"].to(device=dev, dtype=torch.float32, non_blocking=True))
+            old2_parts.append(r["old_logp_k2"].to(device=dev, dtype=torch.float32, non_blocking=True))
+            old3_parts.append(r["old_logp_k3"].to(device=dev, dtype=torch.float32, non_blocking=True))
+            s2a2_parts.append(r.get("s2a_logp_k2", r["old_logp_k2"]).to(device=dev, dtype=torch.float32, non_blocking=True))
+            s2a3_parts.append(r.get("s2a_logp_k3", r["old_logp_k3"]).to(device=dev, dtype=torch.float32, non_blocking=True))
+            adv_parts.append(torch.full((Lr,), float(t["advantage"]), dtype=torch.float32, device=dev))
+            # Keep per-token weights O(1) inside BF16 d_logits GEMM, divide by mean_L * P after!
+            weight_parts.append(torch.full((Lr,), float(tot_resp if False else 1.0) / float(Lr), dtype=torch.float32, device=dev))
+            offset += Ti
+
+        mean_L = float(tot_resp) / float(P)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.long, device=dev)
+        pos_1d = torch.cat(pos_parts, dim=0)
+        doc_ids = torch.cat(doc_parts, dim=0)
+        resp_idx = torch.cat(resp_h_indices, dim=0)
+        targets = torch.cat(target_parts, dim=0)
+        base_lp = torch.cat(base_parts, dim=0)
+        old_lp_map = {2: torch.cat(old2_parts, dim=0), 3: torch.cat(old3_parts, dim=0)}
+        s2a_lp_map = {2: torch.cat(s2a2_parts, dim=0), 3: torch.cat(s2a3_parts, dim=0)}
+        adv_per_tok = torch.cat(adv_parts, dim=0)
+        # Scale by mean_L so mean weight is ~1.0 (optimal BF16 dynamic precision in d_logits GEMM!)
+        tok_weight = torch.cat(weight_parts, dim=0) * mean_L
+
+        # 1. Obtain exact per-document (h0, h1) — zero cross-doc PLE leakage!
+        if cached_h01_list is not None:
+            h0_det = torch.cat([h0i.detach() for h0i, _ in cached_h01_list], dim=1)
+            h_prev = torch.cat([h1i.detach() for _, h1i in cached_h01_list], dim=1)
+        else:
+            h0_list, h1_list = [], []
+            with torch.no_grad():
+                for t in trajs:
+                    ids_i = torch.tensor([t["full_ids"]], dtype=torch.long, device=dev)
+                    hi, posi, ami, cmi, plei = self._prepare_inputs(ids_i)
+                    for li in range(self.cfg.loop_start):
+                        hi = self._run_layer(li, hi, posi, ami, cmi, plei, use_ckpt=False, lora_enabled=False)
+                    h0_list.append(hi)
+                    h1_list.append(self._run_core(hi, posi, ami, cmi, use_ckpt=False, lora_enabled=False))
+            h0_det = torch.cat(h0_list, dim=1).detach()
+            h_prev = torch.cat(h1_list, dim=1).detach()
+
+        pos_emb = self._prepare_rope_only(pos_1d, h0_det)
+        doc_flex_args = prepare_doc_causal_flex_args(doc_ids, T_pack, block_size=64)
+        ckpt_plan = self._build_selective_ckpt_plan(T_pack, selective_ckpt)
+        c_sz = self.cfg.ce_chunk_size
+
+        loss_sums = {}
+        k2_logp_det = None
+        stats = {"L_resp": tot_resp, "n_packed": P}
+
+        set_packed_context(cu_seqlens=cu_seqlens, doc_flex_args=doc_flex_args, max_doc_len=max_doc_len)
+        try:
+            for k in (2, 3):
+                g_in = self.in_gate(h0_det, h_prev)
+                step_e = self.step_embed.weight[k - 1].to(h0_det.dtype).view(1, 1, -1)
+                h_in = h0_det + g_in * (h_prev - h0_det) + step_e
+                u_k = self._run_core(h_in, pos_emb, None, None, use_ckpt=True, lora_enabled=True, ckpt_flags=ckpt_plan[k])
+                g_out = self.out_gate(h_prev, u_k)
+                h_k = h_prev + g_out * (u_k - h_prev)
+                dec_k = self._run_decoder(h_k, pos_emb, None, None, use_ckpt=False, ckpt_flags=ckpt_plan[k])
+
+                h_resp = dec_k[0].index_select(0, resp_idx)
+                old_lp = old_lp_map[k]
+                s2a_lp = s2a_lp_map[k]
+                cur_k2_ref = k2_logp_det if k == 3 else None
+                cur_d_coef = depth_inc_coef if k == 3 else 0.0
+
+                l_sum, cur_lp = fused_chunked_rltt_pg_loss(
+                    h_resp, self.base.lm_head.weight, targets,
+                    old_lp, base_lp, s2a_lp, cur_k2_ref,
+                    adv_per_tok, tok_weight,
+                    clip_low, clip_high, kl_s2a_coef, kl_easy_base_coef,
+                    easy_nll_thresh, cur_d_coef, hard_nll_thresh, c_sz,
+                )
+
+                with torch.no_grad():
+                    ratio_k = (cur_lp - old_lp).clamp(-5.0, 5.0).exp()
+                    clipped = (
+                        ((adv_per_tok > 0.0) & (ratio_k > 1.0 + clip_high))
+                        | ((adv_per_tok < 0.0) & (ratio_k < 1.0 - clip_low))
+                    ).float().mean().item()
+                    log_rs = (s2a_lp - cur_lp).clamp(-8.0, 8.0)
+                    kl_s = (log_rs.exp() - log_rs - 1.0).clamp(0.0, 10.0).mean().item()
+                    easy_m = ((-base_lp) < easy_nll_thresh).float()
+                    log_rb = (base_lp - cur_lp).clamp(-8.0, 8.0)
+                    kl_eb = ((log_rb.exp() - log_rb - 1.0).clamp(0.0, 10.0) * easy_m).sum().item() / max(1.0, easy_m.sum().item())
+                    stats[f"mean_logp_k{k}"] = float(cur_lp.mean().item())
+                    stats[f"mean_ratio_k{k}"] = float(ratio_k.mean().item())
+                    stats[f"clip_frac_k{k}"] = float(clipped)
+                    stats[f"kl_s2a_k{k}"] = float(kl_s)
+                    stats[f"kl_easy_base_k{k}"] = float(kl_eb)
+                    stats[f"g_in_k{k}"] = float(g_in.detach().mean().item())
+                    stats[f"g_out_k{k}"] = float(g_out.detach().mean().item())
+                    if k == 2:
+                        k2_logp_det = cur_lp
+
+                loss_sums[k] = l_sum
+                del dec_k
+                h_prev = h_k
+        finally:
+            clear_packed_context()
+
+        # Undo mean_L scaling and average across P trajectories -> exact (1/P) * sum_i loss_mean_i!
+        total_loss_mean = ((1.0 - k2_weight) * loss_sums[3] + k2_weight * loss_sums[2]) / (mean_L * float(P))
         stats["loss_mean_tensor"] = total_loss_mean
         stats["loss_mean"] = float(total_loss_mean.detach().item())
         stats["depth_gain_k23"] = stats["mean_logp_k3"] - stats["mean_logp_k2"]

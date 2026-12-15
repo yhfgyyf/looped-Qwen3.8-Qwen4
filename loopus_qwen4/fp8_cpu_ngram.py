@@ -246,7 +246,7 @@ _PLE_SHARD_RE = re.compile(
 )
 
 
-def load_qwen4_text_fp8_cpu_ngram(model_dir: str, device: str = "cuda") -> Qwen4ExpForCausalLM:
+def load_qwen4_text_fp8_cpu_ngram(model_dir: str, device: str = "cuda", use_fast_kernels: Optional[bool] = None) -> Qwen4ExpForCausalLM:
     """Load Qwen4-35B-A3B-FP8 text backbone with CPU-resident N-gram table & GPU FP8 MoE experts."""
     t0 = time.time()
     raw_cfg = json.load(open(os.path.join(model_dir, "config.json"), encoding="utf-8"))
@@ -388,6 +388,13 @@ def load_qwen4_text_fp8_cpu_ngram(model_dir: str, device: str = "cuda") -> Qwen4
 
     for p in model.parameters():
         p.requires_grad_(False)
+
+    if use_fast_kernels is None:
+        use_fast_kernels = os.environ.get("QWEN4_FAST_KERNELS", "1") != "0"
+    model._use_fast_kernels = bool(use_fast_kernels)
+    if use_fast_kernels:
+        from .fast_kernels import apply_fast_qwen4_kernels
+        apply_fast_qwen4_kernels(model)
 
     torch.cuda.synchronize()
     gpu_gb = torch.cuda.memory_allocated() / 1e9

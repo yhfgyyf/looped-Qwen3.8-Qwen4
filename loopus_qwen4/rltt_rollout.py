@@ -1,10 +1,13 @@
-"""Stage 2B (RLTT-GRPO) Step 1+2: SGLang K=3 Online Rollouts + Parallel Verification + Length-Aware GRPO Rewards.
+"""Stage 2B (RLTT-GRPO) Step 1+2: Zero-Quant Lossless SGLang K=3 (MTP NEXTN) Rollouts + Async Parallel Verification.
 
 Portable, self-contained rollout & verification runner for `looped-Qwen3.8-Qwen4`:
-  - Launches SGLang `Loop K=3` with the current decoupled LoopUS-v3 adapter (`share_lora_k1=False`).
-  - Generates `G` independent rollouts per prompt with shared-prompt Radix Prefix Caching (`sampling_params.n = G`).
-  - Verifies each rollout in parallel across CPU workers (`math_boxed`, `mc_letter`, `python_pytest`, `python_unittest`)
-    plus automatic repetition-loop detection & rejection.
+  - Launches zero-quant lossless SGLang `Loop K=3` (`--mem-fraction-static 0.90 --mamba-full-memory-ratio 0.85`
+    + native lossless MTP speculative decoding `NEXTN 3/4`, toggleable via `--disable_mtp`) with the current
+    decoupled LoopUS-v3 adapter (`share_lora_k1=False`).
+  - Uses LPT Longest-First domain scheduling (`code_comp`/`math` 14k first, `code_eng` 6k last as tail-fillers)
+    to eliminate straggler concurrency bubbles.
+  - Decouples generation from CPU verification: submits finished rollouts immediately to a non-blocking
+    ProcessPoolExecutor and releases SGLang GPU VRAM the instant the last generation finishes!
   - Computes Accuracy-First + Relative Compression rewards with hard anti-reward-hacking filters:
       * Verified PASS (no loop, not truncated): R = 1.0 + alpha * clip((L_ref - think_toks) / max(L_ref, 256), -0.30, +0.50)
       * Truncated OR repetition loop:           R = -0.20
@@ -50,7 +53,7 @@ def detect_repetition_loop(text: str, n_toks: int = 0) -> tuple[bool, str]:
     if not text or len(text) < 400:
         return False, ""
     tail = text[-6000:]
-    # 1. Exact trailing block repeat (length 40..400 repeated >= 4x)
+    # 1. Exact trailing block repeat (length 48..240 repeated >= 5x)
     for blen in (48, 80, 140, 240):
         if len(tail) >= blen * 4:
             blk = tail[-blen:]
@@ -213,22 +216,40 @@ def compute_group_rewards_and_advantages(
     return active, l_ref, rollouts
 
 
-def launch_sglang_k3(sglang_python: str, virtual_k3_dir: str, ckpt_path: str, port: int, log_path: str):
+def launch_sglang_k3(
+    sglang_python: str,
+    virtual_k3_dir: str,
+    ckpt_path: str,
+    port: int,
+    log_path: str,
+    mem_fraction: float = 0.90,
+    mamba_full_memory_ratio: float = 0.85,
+    enable_mtp: bool = True,
+):
     env = os.environ.copy()
     for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
         env.pop(k, None)
     env["SGLANG_QWEN4_LOOPUS_CKPT"] = os.path.abspath(ckpt_path)
 
+    # 100% Zero-Quantization Lossless SGLang K=3 (native BF16 KV + FP32 SSM + BF16 QSA + lossless Native MTP NEXTN)
+    cmd = [
+        sglang_python, "-m", "sglang.launch_server",
+        "--model-path", virtual_k3_dir, "--trust-remote-code",
+        "--host", "127.0.0.1", "--port", str(port),
+        "--context-length", "20480",
+        "--mem-fraction-static", str(mem_fraction),
+        "--mamba-full-memory-ratio", str(mamba_full_memory_ratio),
+    ]
+    if enable_mtp:
+        cmd.extend([
+            "--speculative-algorithm", "NEXTN",
+            "--speculative-num-steps", "3",
+            "--speculative-eagle-topk", "1",
+            "--speculative-num-draft-tokens", "4",
+        ])
+
     lf = open(log_path, "w")
-    proc = subprocess.Popen(
-        [
-            sglang_python, "-m", "sglang.launch_server",
-            "--model-path", virtual_k3_dir, "--trust-remote-code",
-            "--host", "127.0.0.1", "--port", str(port),
-            "--context-length", "20480", "--mem-fraction-static", "0.85",
-        ],
-        env=env, stdout=lf, stderr=subprocess.STDOUT,
-    )
+    proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for i in range(180):
         if proc.poll() is not None:
@@ -236,7 +257,12 @@ def launch_sglang_k3(sglang_python: str, virtual_k3_dir: str, ckpt_path: str, po
             raise RuntimeError("SGLang died on startup!\n" + open(log_path).read()[-1500:])
         try:
             if opener.open(f"http://127.0.0.1:{port}/health", timeout=2).status == 200:
-                print(f"[RLTT-Rollout] SGLang K=3 healthy after {i*2}s!", flush=True)
+                mtp_tag = "MTP-NEXTN(3/4)" if enable_mtp else "no-MTP"
+                print(
+                    f"[RLTT-Rollout] SGLang K=3 ({mtp_tag}, zero-quant) healthy after {i*2}s "
+                    f"(ckpt={os.path.basename(ckpt_path)})!",
+                    flush=True,
+                )
                 return proc, lf
         except Exception:
             time.sleep(2)
@@ -250,7 +276,7 @@ def _verify_worker(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Stage 2B RLTT-GRPO SGLang K=3 online rollout & verification.")
+    ap = argparse.ArgumentParser(description="Stage 2B RLTT-GRPO SGLang K=3 online rollout & async verification.")
     ap.add_argument("--model_dir", type=str, required=True, help="Path to Qwen4-35B-A3B-FP8 tokenizer/base dir")
     ap.add_argument("--virtual_k3_dir", type=str, required=True, help="Prepared SGLang virtual K=3 model dir")
     ap.add_argument("--prompts", type=str, required=True, help="Verifiable prompts JSONL")
@@ -261,8 +287,11 @@ def main():
     ap.add_argument("--group_size", type=int, default=8)
     ap.add_argument("--temp", type=float, default=0.80)
     ap.add_argument("--port", type=int, default=30033)
-    ap.add_argument("--gen_workers", type=int, default=8)
-    ap.add_argument("--ver_workers", type=int, default=16)
+    ap.add_argument("--gen_workers", type=int, default=10)
+    ap.add_argument("--ver_workers", type=int, default=20)
+    ap.add_argument("--mem_fraction", type=float, default=0.90)
+    ap.add_argument("--mamba_full_memory_ratio", type=float, default=0.85)
+    ap.add_argument("--disable_mtp", action="store_true", help="Disable lossless native MTP speculative decoding")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
@@ -280,14 +309,28 @@ def main():
                 r = json.loads(l)
                 done_ids.add(r["id"])
                 existing.append(r)
+        print(f"[RLTT-Rollout iter={args.rl_iter}] Resuming: {len(done_ids)}/{len(items)} done.", flush=True)
 
     todo = [it for it in items if it["id"] not in done_ids]
     if not todo:
-        print(f"[RLTT-Rollout iter={args.rl_iter}] Already complete ({len(existing)} prompts).", flush=True)
+        print(f"[RLTT-Rollout iter={args.rl_iter}] Already 100% complete ({len(existing)} prompts).", flush=True)
         return
 
+    # LPT Longest-First Domain Scheduling: submit longest-budget prompts (code_comp/math 14k) first,
+    # and shortest-budget prompts (code_eng 6k) last as tail-fillers to eliminate straggler bubbles!
+    todo.sort(key=lambda it: (-MAX_NEW_BY_DOMAIN.get(it.get("domain", ""), 10240), -len(it.get("user_prompt", ""))))
+
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    proc, lf = launch_sglang_k3(args.sglang_python, args.virtual_k3_dir, args.ckpt, args.port, args.out + ".sglang.log")
+    proc, lf = launch_sglang_k3(
+        args.sglang_python,
+        args.virtual_k3_dir,
+        args.ckpt,
+        args.port,
+        args.out + ".sglang.log",
+        mem_fraction=args.mem_fraction,
+        mamba_full_memory_ratio=args.mamba_full_memory_ratio,
+        enable_mtp=not args.disable_mtp,
+    )
     t0 = time.time()
     n_done, total_toks = len(existing), 0
 
@@ -327,43 +370,80 @@ def main():
                     trunc = (fr.get("type") == "length") or (len(oids) >= max_new - 8)
                     is_loop, _ = detect_repetition_loop(txt, len(oids))
                     th_toks = oids.index(close_think_id) if close_think_id in oids else len(oids)
-                    raw.append({"g_idx": g_idx, "output_ids": oids, "text": txt, "resp_toks": len(oids), "think_toks": th_toks, "trunc": bool(trunc), "loop": bool(is_loop)})
+                    raw.append({
+                        "g_idx": g_idx, "output_ids": oids, "text": txt,
+                        "resp_toks": len(oids), "think_toks": th_toks,
+                        "trunc": bool(trunc), "loop": bool(is_loop),
+                    })
                 return it, p_ids, raw
 
+            def _write_verified_group(fout, it, p_ids, raw_rollouts, ver_res):
+                nonlocal total_toks, n_done
+                cleaned = []
+                for rr, (ok, vmsg) in zip(raw_rollouts, ver_res):
+                    if rr["trunc"] or rr["loop"] or not rr["output_ids"]:
+                        ok = False
+                    if vmsg.startswith("loop:"):
+                        rr["loop"] = True
+                    total_toks += rr["resp_toks"]
+                    cleaned.append({
+                        "g_idx": rr["g_idx"], "output_ids": rr["output_ids"],
+                        "resp_toks": rr["resp_toks"], "think_toks": rr["think_toks"],
+                        "ok": bool(ok), "trunc": rr["trunc"], "loop": rr["loop"], "verify_msg": vmsg[:80],
+                    })
+                active, l_ref, scored = compute_group_rewards_and_advantages(cleaned)
+                pass_cnt = sum(1 for r in scored if r["ok"])
+                trunc_cnt = sum(1 for r in scored if r["trunc"])
+                loop_cnt = sum(1 for r in scored if r["loop"])
+                rec = {
+                    "id": it["id"], "rl_iter": args.rl_iter, "domain": it.get("domain", ""),
+                    "prompt_ids": p_ids,
+                    "pass_count": pass_cnt,
+                    "group_size": len(scored),
+                    "trunc_count": trunc_cnt,
+                    "loop_count": loop_cnt,
+                    "l_ref_think": round(l_ref, 1),
+                    "active": bool(active),
+                    "rollouts": scored,
+                }
+                fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fout.flush()
+                existing.append(rec)
+                n_done += 1
+                dt = time.time() - t0
+                print(
+                    f"[RLTT-I{args.rl_iter} {n_done:3d}/{len(items)}] {it['id']:22s} ({it.get('domain', ''):9s}) "
+                    f"pass={pass_cnt}/{len(scored)} tr={trunc_cnt} lp={loop_cnt} "
+                    f"L_ref={l_ref:5.0f} active={int(active)} ({total_toks/max(1e-6,dt):.0f} tok/s, {dt/60:.1f}m)",
+                    flush=True,
+                )
+
+            pending_ver = []
             with open(args.out, "a", encoding="utf-8") as fout:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.gen_workers) as gen_pool:
                     futs = [gen_pool.submit(_gen_one, it) for it in todo]
                     for fut in concurrent.futures.as_completed(futs):
                         it, p_ids, raw = fut.result()
-                        ver_res = list(ver_pool.map(_verify_worker, [(it, rr["text"], rr["resp_toks"]) for rr in raw]))
-                        cleaned = []
-                        for rr, (ok, vmsg) in zip(raw, ver_res):
-                            if rr["trunc"] or rr["loop"] or not rr["output_ids"]:
-                                ok = False
-                            if vmsg.startswith("loop:"):
-                                rr["loop"] = True
-                            total_toks += rr["resp_toks"]
-                            cleaned.append({
-                                "g_idx": rr["g_idx"], "output_ids": rr["output_ids"],
-                                "resp_toks": rr["resp_toks"], "think_toks": rr["think_toks"],
-                                "ok": bool(ok), "trunc": rr["trunc"], "loop": rr["loop"], "verify_msg": vmsg[:80],
-                            })
-                        active, l_ref, scored = compute_group_rewards_and_advantages(cleaned)
-                        rec = {
-                            "id": it["id"], "rl_iter": args.rl_iter, "domain": it.get("domain", ""),
-                            "prompt_ids": p_ids,
-                            "pass_count": sum(1 for r in scored if r["ok"]),
-                            "group_size": len(scored),
-                            "trunc_count": sum(1 for r in scored if r["trunc"]),
-                            "loop_count": sum(1 for r in scored if r["loop"]),
-                            "l_ref_think": round(l_ref, 1),
-                            "active": bool(active),
-                            "rollouts": scored,
-                        }
-                        fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        fout.flush()
-                        n_done += 1
-                        print(f"[RLTT-I{args.rl_iter} {n_done:3d}/{len(items)}] {it['id']:22s} pass={rec['pass_count']}/{rec['group_size']} active={int(active)} L_ref={l_ref:5.0f} ({total_toks/max(1e-6,time.time()-t0):.0f} tok/s)", flush=True)
+                        vfuts = [ver_pool.submit(_verify_worker, (it, rr["text"], rr["resp_toks"])) for rr in raw]
+                        pending_ver.append((it, p_ids, raw, vfuts))
+                        still_pending = []
+                        for item_tuple in pending_ver:
+                            if all(vf.done() for vf in item_tuple[3]):
+                                _write_verified_group(
+                                    fout, item_tuple[0], item_tuple[1], item_tuple[2],
+                                    [vf.result() for vf in item_tuple[3]],
+                                )
+                            else:
+                                still_pending.append(item_tuple)
+                        pending_ver = still_pending
+
+                # Release SGLang GPU immediately while remaining CPU verifications drain!
+                proc.terminate()
+                for item_tuple in pending_ver:
+                    _write_verified_group(
+                        fout, item_tuple[0], item_tuple[1], item_tuple[2],
+                        [vf.result() for vf in item_tuple[3]],
+                    )
     finally:
         proc.terminate()
         try:
@@ -371,6 +451,22 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         lf.close()
+
+    # Iteration summary
+    tot_r = sum(x["group_size"] for x in existing)
+    tot_p = sum(x["pass_count"] for x in existing)
+    tot_tr = sum(x["trunc_count"] for x in existing)
+    tot_lp = sum(x["loop_count"] for x in existing)
+    n_act = sum(1 for x in existing if x["active"])
+    n_zero = sum(1 for x in existing if x["pass_count"] == 0)
+    n_full = sum(1 for x in existing if x["pass_count"] == x["group_size"])
+    all_th = [r["think_toks"] for x in existing for r in x["rollouts"]]
+    pass_th = [r["think_toks"] for x in existing for r in x["rollouts"] if r["ok"]]
+    print(f"\n=== [RLTT-Rollout Iter {args.rl_iter} SUMMARY] ({len(existing)} prompts, {tot_r} rollouts) ===", flush=True)
+    print(f"  Overall Pass@1(avg): {tot_p}/{tot_r} ({100*tot_p/max(1,tot_r):.2f}%) | Pass@G: {len(existing)-n_zero}/{len(existing)} ({100*(len(existing)-n_zero)/max(1,len(existing)):.1f}%)", flush=True)
+    print(f"  Groups: active={n_act}/{len(existing)} (mixed={len(existing)-n_zero-n_full}, all_pass={n_full}, zero_pass={n_zero})", flush=True)
+    print(f"  Health: trunc={tot_tr}/{tot_r} ({100*tot_tr/max(1,tot_r):.1f}%), loops={tot_lp}/{tot_r} ({100*tot_lp/max(1,tot_r):.1f}%)", flush=True)
+    print(f"  Think Toks: all_mean={statistics.mean(all_th) if all_th else 0:.1f}, pass_mean={statistics.mean(pass_th) if pass_th else 0:.1f}", flush=True)
 
 
 if __name__ == "__main__":

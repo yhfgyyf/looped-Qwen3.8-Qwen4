@@ -1,1 +1,5 @@
-d5101d1719647c5d2585ed3454d6c7633b33d312
+# Tested official SGLang base commits:
+# - Qwen4-35B-A3B LoopUS (v1 shared + v3 decoupled + native MTP NEXTN 3/4):
+qwen4_exp: 4852556f65
+# - Qwen3.5 / Qwen3.8-27B LoopUS:
+qwen3_5: d5101d1719647c5d2585ed3454d6c7633b33d312

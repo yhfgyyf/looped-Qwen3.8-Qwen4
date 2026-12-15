@@ -1,20 +1,48 @@
-"""Idempotent installer for SGLang native Qwen4-Exp LoopUS runtime (v1 shared & v3 decoupled) and </think> parser fix.
+"""Idempotent installer for SGLang native Qwen4-Exp LoopUS runtime (v1 shared & v3 decoupled), MTP fix & </think> parser fix.
 
-Installs:
-  1. `python/sglang/srt/models/qwen4_exp_loopus.py`
-  2. Minimal surgical hooks in `python/sglang/srt/models/qwen4_exp.py`
-     (activates ONLY when `SGLANG_QWEN4_LOOPUS_CKPT` is set; zero overhead otherwise):
-       - v1/v2 (`share_lora_k1=True`): merges Core LoRA directly into real core layers L12..27.
-       - v3 (`share_lora_k1=False`): keeps real layers L12..27 100% untouched Base (`K=1 === Base`)
-         and installs a `1.144 GB` BF16 LoRA-merged clone (+ optional MoE Router LoRA) on virtual
-         loop layers inside `materialize_loop_layers()` while sharing FP8 routed experts by pointer.
-  3. Special-token preservation in `python/sglang/srt/entrypoints/openai/serving_chat.py`
-     so `--reasoning-parser qwen3` keeps `</think>` when the tokenizer marks it special (Qwen4).
+Supports BOTH:
+  - Official upstream SGLang (e.g. `4852556f65`+): applies `qwen4_exp_loopus.patch` cleanly to install
+    virtual loop-layer config/scheduling (`configs/qwen4_exp.py`, `models/qwen4_exp.py`), decoupled
+    `Qwen4LoopUSRuntime` hooks, native MTP NEXTN draft-model compatibility (`configs/model_config.py`),
+    and Qwen4 `</think>` special-token preservation (`serving_chat.py`).
+  - Pre-looped SGLang forks that already include `_forward_loop_schedule`: applies surgical in-place
+    patches to `qwen4_exp.py`, `model_config.py` (MTP draft fix), and `serving_chat.py`.
+
+All runtime hooks activate ONLY when `SGLANG_QWEN4_LOOPUS_CKPT` is set (zero overhead otherwise).
 """
 import argparse
 import os
 import shutil
+import subprocess
 import sys
+
+
+def patch_model_config_mtp(path: str) -> None:
+    if not os.path.isfile(path):
+        print(f"  -> Warning: {path} not found, skipping MTP draft loop_config fix.")
+        return
+    src = open(path, "r", encoding="utf-8").read()
+    if "text_config.loop_config = None" in src:
+        print("  -> model_config.py already has MTP draft loop_config reset. Skipping.")
+        return
+
+    anchor = (
+        '            text_config.num_hidden_layers = 1\n'
+        '            text_config.layer_types = ["full_attention"]\n'
+        '            text_config.full_attention_interval = 1\n'
+    )
+    replacement = (
+        anchor
+        + "            text_config.loop_config = None\n"
+        + "            text_config.loop_virtual_layer_sources = []\n"
+        + "            text_config.loop_real_num_hidden_layers = 1\n"
+    )
+    if anchor in src:
+        src = src.replace(anchor, replacement, 1)
+        open(path, "w", encoding="utf-8").write(src)
+        print("  -> Patched model_config.py cleanly for Qwen4-Exp MTP NEXTN draft compatibility!")
+    else:
+        print("  -> Warning: MTP draft anchor not found in model_config.py; skip if not using NEXTN MTP.")
 
 
 def patch_qwen4_exp(path: str) -> None:
@@ -229,6 +257,9 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     models_dir = os.path.join(args.sglang_dir, "python", "sglang", "srt", "models")
     qwen4_py = os.path.join(models_dir, "qwen4_exp.py")
+    model_cfg_py = os.path.join(args.sglang_dir, "python", "sglang", "srt", "configs", "model_config.py")
+    serving_chat_py = os.path.join(args.sglang_dir, "python", "sglang", "srt", "entrypoints", "openai", "serving_chat.py")
+
     if not os.path.isfile(qwen4_py):
         print(f"  -> {qwen4_py} not found (this SGLang checkout may not include Qwen4-Exp yet). Skipping Qwen4 patch.")
         sys.exit(0)
@@ -237,10 +268,30 @@ def main():
     shutil.copy2(os.path.join(here, "qwen4_exp_loopus.py"), dst_rt)
     print(f"  -> Installed {dst_rt}")
 
+    src_q4 = open(qwen4_py, "r", encoding="utf-8").read()
+    full_patch = os.path.join(here, "qwen4_exp_loopus.patch")
+
+    # Upstream official SGLang (no built-in `_forward_loop_schedule` yet): apply unified full patch cleanly!
+    if "_forward_loop_schedule" not in src_q4 and os.path.isfile(full_patch):
+        print("  -> Detected upstream SGLang without Qwen4 virtual loop scheduling; applying qwen4_exp_loopus.patch ...")
+        chk = subprocess.run(
+            ["git", "-C", args.sglang_dir, "apply", "--check", full_patch],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if chk.returncode != 0:
+            raise RuntimeError(
+                f"Failed to check {full_patch} against {args.sglang_dir}!\n"
+                f"Check sglang_loopus/SGLANG_BASE_COMMIT.txt for the tested upstream commit.\n"
+                f"git apply stderr:\n{chk.stderr}"
+            )
+        subprocess.run(["git", "-C", args.sglang_dir, "apply", full_patch], check=True)
+        print("  -> Applied qwen4_exp_loopus.patch cleanly (loop_config + v1/v3 LoopUS + MTP NEXTN + </think>)!")
+        return
+
+    # Already has loop scheduling (either pre-patched or custom loop fork): ensure all 3 surgical hooks exist!
     patch_qwen4_exp(qwen4_py)
-    patch_serving_chat(
-        os.path.join(args.sglang_dir, "python", "sglang", "srt", "entrypoints", "openai", "serving_chat.py")
-    )
+    patch_model_config_mtp(model_cfg_py)
+    patch_serving_chat(serving_chat_py)
 
 
 if __name__ == "__main__":
